@@ -1,0 +1,416 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <pkgdemonteam@gmail.com>
+Date: Sun, 29 Nov 2026 20:41:00 -0600
+Subject: [PATCH] bcm2712_pinctrl: mux the BCM2712 GPIO pins; SD slots
+ apply their pins
+
+pinctrl@7d504100 ("brcm,bcm2712d0-pinctrl") had no driver. The firmware
+leaves the Wi-Fi SDIO pins (gpio30-35, function "sd2") as plain GPIOs,
+so mmc@1100000 sent CMD5 into nothing and found no card even with the
+chip powered (nextbsd-kernel#444). Measured on a Pi 500+: mux registers
+0x08 and 0x0c read 0 before, and with sd2 selected the SDIO card answers
+(3 functions).
+
+An fdt_pinctrl(9) provider for the D0 stepping (Pi 500/500+ and later
+Pi 5s): a 4-bit function select per pin (0 = GPIO, 1-8 the pin's
+alternate functions) and a 2-bit pull, at per-pin positions from a
+table (register layout as in Raspberry Pi's Linux driver). Generic
+binding, with group nodes whose children carry pins/function/bias, as
+sdio2_30_pins does. Nothing is configured at attach; bcm2712_sdhci now
+applies its own "default" state, and the Bluetooth UART (uart0 on
+gpio24-27) can do the same. The eMMC/SD pads have pulls only and are
+left as the firmware set them. The C0 stepping's table is not included.
+
+Registers are only touched to configure a pin: reading the whole
+0x20-byte window at attach raised an asynchronous SError (panic) on the
+Pi 500+, while 0x08-0x18 read back fine.
+---
+diff --git a/sys/arm/broadcom/bcm2835/bcm2712_pinctrl.c b/sys/arm/broadcom/bcm2835/bcm2712_pinctrl.c
+new file mode 100644
+index 000000000..acd40ab8c
+--- /dev/null
++++ b/sys/arm/broadcom/bcm2835/bcm2712_pinctrl.c
+@@ -0,0 +1,342 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.
++ */
++
++/*
++ * Pin multiplexing for the BCM2712's main GPIO pins (pinctrl@7d504100,
++ * "brcm,bcm2712d0-pinctrl", the D0 stepping in the Pi 500/500+ and later
++ * Pi 5s). The pins themselves are driven by brcmstb_gpio(4) through
++ * gpio@7d508500; this block only chooses what each pin is connected to
++ * and its pull.
++ *
++ * The firmware leaves the Wi-Fi SDIO pins (gpio30-35, "sd2") and the
++ * Bluetooth UART (gpio24-27, "uart0") unmuxed, so the SD controller at
++ * mmc@1100000 talks to nothing until its "default" pin state is applied.
++ *
++ * Registers are touched only to configure a pin, never scanned: reading
++ * all eight words of the node's 0x20-byte window at attach raised an
++ * asynchronous SError that panicked a Pi 500+, while 0x08-0x18 (the sd2
++ * and uart0 mux and pull registers) read back fine. 0x1c backs no pin and
++ * is the likely culprit; it is never accessed.
++ *
++ * Each pin has a 4-bit function select, eight to a register (0 = GPIO,
++ * 1-8 = the pin's alternate functions below), and a 2-bit pull field
++ * (0 none, 1 down, 2 up) in later registers. The positions are not linear
++ * in the pin number, so they come from a table. Only consumer-driven
++ * configuration is done: a driver applies its own pinctrl-0 with
++ * fdt_pinctrl_configure_by_name(); nothing else is changed at attach.
++ *
++ * Configuration nodes use the generic binding, possibly as children of
++ * the node pinctrl-0 names:
++ *
++ *	sdio2_30_pins {
++ *		pin_clk  { function = "sd2"; pins = "gpio30"; bias-disable; };
++ *		pin_cmd  { function = "sd2"; pins = "gpio31"; bias-pull-up; };
++ *		pins_dat { function = "sd2"; pins = "gpio32", ...; bias-pull-up; };
++ *	};
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/bus.h>
++#include <sys/kernel.h>
++#include <sys/lock.h>
++#include <sys/module.h>
++#include <sys/mutex.h>
++#include <sys/rman.h>
++
++#include <machine/bus.h>
++
++#include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/ofw_bus_subr.h>
++#include <dev/ofw/openfirm.h>
++#include <dev/fdt/fdt_pinctrl.h>
++
++#include "fdt_pinctrl_if.h"
++
++#define	BCM2712_NFUNCS		8	/* alternate functions per pin */
++#define	BCM2712_NPINS		36
++#define	BCM2712_PULL_NONE	0
++#define	BCM2712_PULL_DOWN	1
++#define	BCM2712_PULL_UP		2
++
++struct bcm2712_pin {
++	uint8_t		valid;
++	uint8_t		mux_reg;	/* register index of the 4-bit fsel */
++	uint8_t		mux_slot;	/* nibble within it */
++	uint8_t		pad_reg;	/* register index of the 2-bit pull */
++	uint8_t		pad_slot;	/* 2-bit field within it */
++	const char	*funcs[BCM2712_NFUNCS];
++};
++
++#define	PIN(n, mr, mb, pr, pb, ...) \
++	[n] = { 1, mr, mb, pr, pb, { __VA_ARGS__ } }
++
++/* D0 stepping, gpio@7d508500 pins. Pins 0 and 5-9 have no mux. */
++static const struct bcm2712_pin bcm2712_d0_pins[BCM2712_NPINS] = {
++	PIN(1, 0, 0, 4, 5, "vc_i2c0", "usb_pwr", "gpclk0", "sd_card_e",
++	    "vc_spi3", "sr_edm_sense", "vc_spi0", "vc_uart0"),
++	PIN(2, 0, 1, 4, 6, "vc_i2c0", "usb_pwr", "gpclk1", "sd_card_e",
++	    "vc_spi3", "clk_observe", "vc_spi0", "vc_uart0"),
++	PIN(3, 0, 2, 4, 7, "vc_i2c3", "usb_vbus", "gpclk2", "sd_card_e",
++	    "vc_spi3", "vc_spi0", "vc_uart0"),
++	PIN(4, 0, 3, 4, 8, "vc_i2c3", "vc_pwm1", "vc_spi3", "sd_card_e",
++	    "vc_spi3", "vc_spi0", "vc_uart0"),
++	PIN(10, 0, 4, 4, 9, "bsc_m3", "vc_pwm1", "vc_spi3", "sd_card_e",
++	    "vc_spi3", "gpclk0"),
++	PIN(11, 0, 5, 4, 10, "bsc_m3", "vc_spi3", "clk_observe", "sd_card_c",
++	    "gpclk1"),
++	PIN(12, 0, 6, 4, 11, "spi_s", "vc_spi3", "sd_card_c", "sd_card_d"),
++	PIN(13, 0, 7, 4, 12, "spi_s", "vc_spi3", "sd_card_c", "sd_card_d"),
++	PIN(14, 1, 0, 4, 13, "spi_s", "uui", "arm_jtag", "vc_pwm0", "vc_i2c0",
++	    "sd_card_d"),
++	PIN(15, 1, 1, 4, 14, "spi_s", "uui", "arm_jtag", "vc_pwm0", "vc_i2c0",
++	    "gpclk0"),
++	PIN(18, 1, 2, 5, 0, "sd_card_f", "vc_pwm1"),
++	PIN(19, 1, 3, 5, 1, "sd_card_f", "usb_pwr", "vc_pwm1"),
++	PIN(20, 1, 4, 5, 2, "vc_i2c3", "uui", "vc_uart0", "arm_jtag",
++	    "vc_uart2"),
++	PIN(21, 1, 5, 5, 3, "vc_i2c3", "uui", "vc_uart0", "arm_jtag",
++	    "vc_uart2"),
++	PIN(22, 1, 6, 5, 4, "sd_card_f", "vc_uart0", "vc_i2c3"),
++	PIN(23, 1, 7, 5, 5, "vc_uart0", "vc_i2c3"),
++	PIN(24, 2, 0, 5, 6, "sd_card_b", "vc_spi0", "arm_jtag", "uart0",
++	    "usb_pwr", "vc_uart2", "vc_uart0"),
++	PIN(25, 2, 1, 5, 7, "sd_card_b", "vc_spi0", "arm_jtag", "uart0",
++	    "usb_pwr", "vc_uart2", "vc_uart0"),
++	PIN(26, 2, 2, 5, 8, "sd_card_b", "vc_spi0", "arm_jtag", "uart0",
++	    "usb_vbus", "vc_uart2", "vc_spi0"),
++	PIN(27, 2, 3, 5, 9, "sd_card_b", "vc_spi0", "arm_jtag", "uart0",
++	    "vc_uart2", "vc_spi0"),
++	PIN(28, 2, 4, 5, 10, "sd_card_b", "vc_spi0", "arm_jtag", "vc_i2c0",
++	    "vc_spi0"),
++	PIN(29, 2, 5, 5, 11, "arm_jtag", "vc_i2c0", "vc_spi0"),
++	PIN(30, 2, 6, 5, 12, "sd2", "gpclk0", "vc_pwm0"),
++	PIN(31, 2, 7, 5, 13, "sd2", "vc_spi3", "vc_pwm0"),
++	PIN(32, 3, 0, 5, 14, "sd2", "vc_spi3", "vc_uart3"),
++	PIN(33, 3, 1, 6, 0, "sd2", "vc_spi3", "vc_uart3"),
++	PIN(34, 3, 2, 6, 1, "sd2", "vc_spi3", "vc_i2c5"),
++	PIN(35, 3, 3, 6, 2, "sd2", "vc_spi3", "vc_i2c5"),
++};
++
++struct bcm2712_pinctrl_softc {
++	device_t		dev;
++	struct resource		*res;
++	struct mtx		mtx;
++	const struct bcm2712_pin *pins;
++};
++
++static struct ofw_compat_data compat_data[] = {
++	{ "brcm,bcm2712d0-pinctrl",	(uintptr_t)bcm2712_d0_pins },
++	{ NULL,				0 }
++};
++
++static int
++bcm2712_pinctrl_parse_pin(const char *name, int *pin)
++{
++	char *end;
++	long n;
++
++	if (strncmp(name, "gpio", 4) != 0)
++		return (EINVAL);
++	n = strtol(name + 4, &end, 10);
++	if (end == name + 4 || *end != '\0' || n < 0 || n >= BCM2712_NPINS)
++		return (EINVAL);
++	*pin = n;
++	return (0);
++}
++
++/* Apply one node that carries "pins". */
++static int
++bcm2712_pinctrl_apply(struct bcm2712_pinctrl_softc *sc, phandle_t node)
++{
++	const struct bcm2712_pin *p;
++	char *function, *pins, *s;
++	uint32_t reg, oreg;
++	ssize_t len;
++	int error, fsel, i, pin, pull;
++
++	len = OF_getprop_alloc(node, "pins", (void **)&pins);
++	if (len <= 0)
++		return (ENOENT);
++	function = NULL;
++	(void)OF_getprop_alloc(node, "function", (void **)&function);
++
++	pull = -1;
++	if (OF_hasprop(node, "bias-pull-up"))
++		pull = BCM2712_PULL_UP;
++	else if (OF_hasprop(node, "bias-pull-down"))
++		pull = BCM2712_PULL_DOWN;
++	else if (OF_hasprop(node, "bias-disable"))
++		pull = BCM2712_PULL_NONE;
++
++	error = 0;
++	for (s = pins; s < pins + len && *s != '\0'; s += strlen(s) + 1) {
++		/*
++		 * The eMMC/SD pads (emmc_cmd, emmc_dat0, ...) have pulls but no
++		 * mux. The SD slot works with the firmware's settings, so they
++		 * are left alone.
++		 */
++		if (strncmp(s, "emmc_", 5) == 0)
++			continue;
++		if (bcm2712_pinctrl_parse_pin(s, &pin) != 0 ||
++		    !sc->pins[pin].valid) {
++			device_printf(sc->dev, "unknown pin \"%s\"\n", s);
++			error = EINVAL;
++			break;
++		}
++		p = &sc->pins[pin];
++
++		fsel = -1;
++		if (function != NULL) {
++			if (strcmp(function, "gpio") == 0)
++				fsel = 0;
++			for (i = 0; fsel < 0 && i < BCM2712_NFUNCS; i++)
++				if (p->funcs[i] != NULL &&
++				    strcmp(p->funcs[i], function) == 0)
++					fsel = i + 1;
++			if (fsel < 0) {
++				device_printf(sc->dev,
++				    "gpio%d has no \"%s\" function\n", pin,
++				    function);
++				error = EINVAL;
++				break;
++			}
++		}
++
++		mtx_lock_spin(&sc->mtx);
++		if (fsel >= 0) {
++			oreg = reg = bus_read_4(sc->res, p->mux_reg * 4);
++			reg &= ~(0xfU << (p->mux_slot * 4));
++			reg |= (uint32_t)fsel << (p->mux_slot * 4);
++			if (reg != oreg)
++				bus_write_4(sc->res, p->mux_reg * 4, reg);
++		}
++		if (pull >= 0) {
++			reg = bus_read_4(sc->res, p->pad_reg * 4);
++			reg &= ~(0x3U << (p->pad_slot * 2));
++			reg |= (uint32_t)pull << (p->pad_slot * 2);
++			bus_write_4(sc->res, p->pad_reg * 4, reg);
++		}
++		mtx_unlock_spin(&sc->mtx);
++
++		if (bootverbose)
++			device_printf(sc->dev, "gpio%d:%s%s%s\n", pin,
++			    fsel >= 0 ? " function " : "",
++			    fsel < 0 ? "" : fsel == 0 ? "gpio" :
++			    p->funcs[fsel - 1],
++			    pull < 0 ? "" : pull == BCM2712_PULL_UP ?
++			    ", pull-up" : pull == BCM2712_PULL_DOWN ?
++			    ", pull-down" : ", no pull");
++	}
++
++	OF_prop_free(function);
++	OF_prop_free(pins);
++	return (error);
++}
++
++static int
++bcm2712_pinctrl_configure(device_t dev, phandle_t cfgxref)
++{
++	struct bcm2712_pinctrl_softc *sc = device_get_softc(dev);
++	phandle_t child, node;
++	int error;
++
++	node = OF_node_from_xref(cfgxref);
++	error = bcm2712_pinctrl_apply(sc, node);
++	if (error != ENOENT)
++		return (error);
++
++	/* A group: each child is one pins/function/bias node. */
++	error = 0;
++	for (child = OF_child(node); child != 0; child = OF_peer(child)) {
++		error = bcm2712_pinctrl_apply(sc, child);
++		if (error != 0 && error != ENOENT)
++			return (error);
++	}
++	return (0);
++}
++
++static int
++bcm2712_pinctrl_probe(device_t dev)
++{
++
++	if (!ofw_bus_status_okay(dev))
++		return (ENXIO);
++	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0)
++		return (ENXIO);
++
++	device_set_desc(dev, "BCM2712 pin controller");
++	return (BUS_PROBE_DEFAULT);
++}
++
++static int
++bcm2712_pinctrl_attach(device_t dev)
++{
++	struct bcm2712_pinctrl_softc *sc = device_get_softc(dev);
++	int rid;
++
++	sc->dev = dev;
++	sc->pins = (const struct bcm2712_pin *)
++	    ofw_bus_search_compatible(dev, compat_data)->ocd_data;
++
++	rid = 0;
++	sc->res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid, RF_ACTIVE);
++	if (sc->res == NULL) {
++		device_printf(dev, "cannot map registers\n");
++		return (ENXIO);
++	}
++	if (rman_get_size(sc->res) < 0x18 + 4) {
++		device_printf(dev, "register window too small\n");
++		bus_release_resource(dev, SYS_RES_MEMORY, rid, sc->res);
++		return (ENXIO);
++	}
++	mtx_init(&sc->mtx, device_get_nameunit(dev), NULL, MTX_SPIN);
++
++	/*
++	 * Consumers apply their own states; nothing is configured here, so
++	 * a pin the firmware set up and no driver claims stays as it is.
++	 */
++	fdt_pinctrl_register(dev, NULL);
++	return (0);
++}
++
++static int
++bcm2712_pinctrl_detach(device_t dev)
++{
++
++	return (EBUSY);
++}
++
++static device_method_t bcm2712_pinctrl_methods[] = {
++	DEVMETHOD(device_probe,		bcm2712_pinctrl_probe),
++	DEVMETHOD(device_attach,	bcm2712_pinctrl_attach),
++	DEVMETHOD(device_detach,	bcm2712_pinctrl_detach),
++
++	DEVMETHOD(fdt_pinctrl_configure, bcm2712_pinctrl_configure),
++
++	DEVMETHOD_END
++};
++
++static driver_t bcm2712_pinctrl_driver = {
++	"pinctrl",
++	bcm2712_pinctrl_methods,
++	sizeof(struct bcm2712_pinctrl_softc),
++};
++
++EARLY_DRIVER_MODULE(bcm2712_pinctrl, simplebus, bcm2712_pinctrl_driver, 0, 0,
++    BUS_PASS_INTERRUPT + BUS_PASS_ORDER_LATE);
+diff --git a/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c b/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
+index d3971c874..5e073488a 100644
+--- a/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
++++ b/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
+@@ -43,6 +43,7 @@
+ #include <dev/ofw/openfirm.h>
+ 
+ #include <dev/clk/clk.h>
++#include <dev/fdt/fdt_pinctrl.h>
+ #include <dev/phy/phy.h>
+ #include <dev/regulator/regulator.h>
+ #include <dev/syscon/syscon.h>
+@@ -146,6 +147,14 @@ bcm2712_sdhci_attach(device_t dev)
+ 			    err);
+ 	}
+ 
++	/*
++	 * The slot's pins: the firmware leaves the SDIO Wi-Fi pins
++	 * (gpio30-35, "sd2") unmuxed, so mmc@1100000 needs its default state.
++	 * Harmless where there is no pinctrl driver or no pinctrl-0.
++	 */
++	if (OF_hasprop(node, "pinctrl-0"))
++		(void)fdt_pinctrl_configure_by_name(dev, "default");
++
+ 	bcm2712_sdhci_route_cd(dev, node);
+ 
+ 	return (sdhci_fdt_attach(dev));
+diff --git a/sys/conf/files.arm64 b/sys/conf/files.arm64
+index 7b09dab53..612ce3ed7 100644
+--- a/sys/conf/files.arm64
++++ b/sys/conf/files.arm64
+@@ -602,6 +602,7 @@ arm/broadcom/bcm2835/bcm2712_l2intc.c			optional soc_brcm_bcm2712 fdt
+ arm/broadcom/bcm2835/bcm2712_mip.c			optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/bcm2712_sdhci.c			optional soc_brcm_bcm2712 sdhci fdt regulator clk
+ arm/broadcom/bcm2835/brcmstb_gpio.c			optional soc_brcm_bcm2712 gpio fdt
++arm/broadcom/bcm2835/bcm2712_pinctrl.c			optional soc_brcm_bcm2712 fdt
+ arm/broadcom/bcm2835/rp1.c				optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/rp1_clk.c				optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/rp1_gpio.c				optional soc_brcm_bcm2712 gpio fdt pci
+-- 
+2.54.0

@@ -1,0 +1,484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <pkgdemonteam@gmail.com>
+Date: Sun, 29 Nov 2026 20:40:00 -0600
+Subject: [PATCH] brcmstb_gpio: drive the BCM2712's GIO GPIO blocks
+
+The BCM2712's own GPIO controllers ("brcm,brcmstb-gpio": gio at
+gpio@7d508500 and gio_aon at gpio@7d517c00) had no driver, so nothing
+could drive the lines that power the Wi-Fi/Bluetooth chip:
+
+  wl-on-reg (regulator-fixed, mmc@1100000's vmmc-supply)
+      gpio = <&gio 28 GPIO_ACTIVE_HIGH>     WL_ON
+  serial@7d50c000/bluetooth
+      shutdown-gpios = <&gio 29 ...>        BT_ON
+
+regfix attached wl-on-reg without its GPIO, and WL_ON stayed an input,
+holding the BCM43455 in reset (nextbsd-kernel#444).
+
+Each bank is eight registers at a 0x20 stride (ODEN, DATA, IODIR, then
+the interrupt registers); widths come from brcm,gpio-bank-widths. With
+brcm,gpio-direct, as in Raspberry Pi's device trees, a bank takes 32 pin
+numbers, matching gpio-line-names. Direction, value and open drain only:
+no interrupts (left as the firmware set them) and no muxing, which is
+the separate pinctrl block.
+
+It attaches at BUS_PASS_INTERRUPT, after regfix (BUS_PASS_BUS) and before
+the SD controllers, and regfix picks the GPIO up on its next new_pass, so
+wl-on-reg registers before mmc@1100000 enables it. Switching a pin to
+output first loads DATA with the requested preset or the current level,
+so lines the firmware already drives (RP1_RUN's gpio-hog) do not glitch.
+
+Checked on a Pi 500+: both blocks attach, regfix takes wl-on-reg, and
+gpioctl shows gio28 as an output driven high ("shutting down
+wl-on-regulator... busy").
+---
+diff --git a/sys/arm/broadcom/bcm2835/brcmstb_gpio.c b/sys/arm/broadcom/bcm2835/brcmstb_gpio.c
+new file mode 100644
+index 000000000..9052d0b4e
+--- /dev/null
++++ b/sys/arm/broadcom/bcm2835/brcmstb_gpio.c
+@@ -0,0 +1,430 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.
++ */
++
++/*
++ * GPIO for Broadcom set-top-box style "GIO" blocks ("brcm,brcmstb-gpio"),
++ * the SoC GPIO controllers of the BCM2712 (Raspberry Pi 5 family):
++ *
++ *   gio      gpio@7d508500  banks of 32 + 4: WL_ON (28), BT_ON (29), the
++ *                           Bluetooth UART and the Wi-Fi SDIO pins
++ *   gio_aon  gpio@7d517c00  banks of 15 + 6: SD_PWR_ON, RP1_RUN, ...
++ *
++ * Without it nothing can drive the Wi-Fi chip's WL_ON line (the
++ * "wl-on-reg" fixed regulator that is mmc@1100000's vmmc-supply) or the
++ * Bluetooth core's shutdown-gpios, so both stay in reset.
++ *
++ * Each bank is eight 32-bit registers at a 0x20 stride:
++ *
++ *   0x00 ODEN   open-drain enable
++ *   0x04 DATA   output value; reads the pin level
++ *   0x08 IODIR  1 = input, 0 = output
++ *   0x0c EC, 0x10 EI, 0x14 MASK, 0x18 LEVEL, 0x1c STAT  (interrupts)
++ *
++ * Bank widths come from "brcm,gpio-bank-widths". With "brcm,gpio-direct"
++ * (Raspberry Pi's device trees) every bank occupies 32 pin numbers, so a
++ * GPIO specifier's pin is bank * 32 + bit, which is also how the node's
++ * gpio-line-names are laid out; without it the banks are numbered
++ * contiguously, as in the upstream binding.
++ *
++ * Deliberately narrow: pin direction, value and open drain. No pin
++ * multiplexing (that is the separate pinctrl block) and no interrupts,
++ * whose registers are left exactly as the firmware set them.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/bus.h>
++#include <sys/gpio.h>
++#include <sys/kernel.h>
++#include <sys/lock.h>
++#include <sys/module.h>
++#include <sys/mutex.h>
++#include <sys/rman.h>
++
++#include <machine/bus.h>
++
++#include <dev/gpio/gpiobusvar.h>
++#include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/ofw_bus_subr.h>
++#include <dev/ofw/openfirm.h>
++
++#include "gpio_if.h"
++
++#define	GIO_BANK_SIZE		0x20
++#define	GIO_ODEN(b)		((b) * GIO_BANK_SIZE + 0x00)
++#define	GIO_DATA(b)		((b) * GIO_BANK_SIZE + 0x04)
++#define	GIO_IODIR(b)		((b) * GIO_BANK_SIZE + 0x08)
++
++#define	GIO_MAX_BANKS		8
++#define	GIO_CAPS	(GPIO_PIN_INPUT | GPIO_PIN_OUTPUT | \
++			 GPIO_PIN_OPENDRAIN | GPIO_PIN_PUSHPULL)
++
++struct brcmstb_gpio_softc {
++	device_t		dev;
++	device_t		busdev;
++	struct resource		*res;
++	struct mtx		mtx;
++	int			nbanks;
++	uint32_t		width[GIO_MAX_BANKS];
++	uint32_t		first[GIO_MAX_BANKS];	/* first pin number */
++	uint32_t		npins;			/* pin numbers spanned */
++	bool			direct;
++};
++
++static struct ofw_compat_data compat_data[] = {
++	{ "brcm,brcmstb-gpio",	1 },
++	{ NULL,			0 }
++};
++
++#define	GIO_LOCK(sc)	mtx_lock_spin(&(sc)->mtx)
++#define	GIO_UNLOCK(sc)	mtx_unlock_spin(&(sc)->mtx)
++#define	RD4(sc, o)	bus_read_4((sc)->res, (o))
++#define	WR4(sc, o, v)	bus_write_4((sc)->res, (o), (v))
++
++/* Pin number -> bank and bit; false for a number no bank backs. */
++static bool
++brcmstb_gpio_pin(struct brcmstb_gpio_softc *sc, uint32_t pin, int *bank,
++    uint32_t *bit)
++{
++	int b;
++
++	for (b = 0; b < sc->nbanks; b++) {
++		if (pin >= sc->first[b] && pin < sc->first[b] + sc->width[b]) {
++			*bank = b;
++			*bit = 1U << (pin - sc->first[b]);
++			return (true);
++		}
++	}
++	return (false);
++}
++
++static device_t
++brcmstb_gpio_get_bus(device_t dev)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++
++	return (sc->busdev);
++}
++
++static int
++brcmstb_gpio_pin_max(device_t dev, int *maxpin)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++
++	*maxpin = sc->npins - 1;
++	return (0);
++}
++
++static int
++brcmstb_gpio_pin_getname(device_t dev, uint32_t pin, char *name)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++	int bank;
++	uint32_t bit;
++
++	if (pin >= sc->npins)
++		return (EINVAL);
++	if (!brcmstb_gpio_pin(sc, pin, &bank, &bit))
++		snprintf(name, GPIOMAXNAME, "-");
++	else
++		snprintf(name, GPIOMAXNAME, "gio%u", pin);
++	return (0);
++}
++
++static int
++brcmstb_gpio_pin_getcaps(device_t dev, uint32_t pin, uint32_t *caps)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++	int bank;
++	uint32_t bit;
++
++	if (!brcmstb_gpio_pin(sc, pin, &bank, &bit))
++		*caps = 0;
++	else
++		*caps = GIO_CAPS;
++	return (0);
++}
++
++static int
++brcmstb_gpio_pin_getflags(device_t dev, uint32_t pin, uint32_t *flags)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++	int bank;
++	uint32_t bit;
++
++	if (!brcmstb_gpio_pin(sc, pin, &bank, &bit))
++		return (EINVAL);
++	GIO_LOCK(sc);
++	if (RD4(sc, GIO_IODIR(bank)) & bit)
++		*flags = GPIO_PIN_INPUT;
++	else
++		*flags = GPIO_PIN_OUTPUT | ((RD4(sc, GIO_ODEN(bank)) & bit) ?
++		    GPIO_PIN_OPENDRAIN : GPIO_PIN_PUSHPULL);
++	GIO_UNLOCK(sc);
++	return (0);
++}
++
++static int
++brcmstb_gpio_pin_setflags(device_t dev, uint32_t pin, uint32_t flags)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++	uint32_t bit, data, dir, oden;
++	int bank;
++
++	if (!brcmstb_gpio_pin(sc, pin, &bank, &bit))
++		return (EINVAL);
++	if ((flags & (GPIO_PIN_INPUT | GPIO_PIN_OUTPUT)) ==
++	    (GPIO_PIN_INPUT | GPIO_PIN_OUTPUT))
++		return (EINVAL);
++	if (flags & ~(GIO_CAPS | GPIO_PIN_PRESET_LOW | GPIO_PIN_PRESET_HIGH))
++		return (EINVAL);
++
++	GIO_LOCK(sc);
++	dir = RD4(sc, GIO_IODIR(bank));
++	if (flags & GPIO_PIN_OUTPUT) {
++		/*
++		 * Load DATA before turning the driver on, so the line does not
++		 * glitch: to the requested preset, or else to the level the
++		 * pin is at now (a line the firmware already drives keeps its
++		 * value, e.g. RP1_RUN through its gpio-hog).
++		 */
++		data = RD4(sc, GIO_DATA(bank));
++		if (flags & GPIO_PIN_PRESET_HIGH)
++			data |= bit;
++		else if (flags & GPIO_PIN_PRESET_LOW)
++			data &= ~bit;
++		WR4(sc, GIO_DATA(bank), data);
++		oden = RD4(sc, GIO_ODEN(bank));
++		if (flags & GPIO_PIN_OPENDRAIN)
++			oden |= bit;
++		else
++			oden &= ~bit;
++		WR4(sc, GIO_ODEN(bank), oden);
++		WR4(sc, GIO_IODIR(bank), dir & ~bit);
++	} else if (flags & GPIO_PIN_INPUT) {
++		WR4(sc, GIO_IODIR(bank), dir | bit);
++	}
++	GIO_UNLOCK(sc);
++	return (0);
++}
++
++static int
++brcmstb_gpio_pin_get(device_t dev, uint32_t pin, unsigned int *val)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++	int bank;
++	uint32_t bit;
++
++	if (!brcmstb_gpio_pin(sc, pin, &bank, &bit))
++		return (EINVAL);
++	*val = (RD4(sc, GIO_DATA(bank)) & bit) ? 1 : 0;
++	return (0);
++}
++
++static int
++brcmstb_gpio_pin_set(device_t dev, uint32_t pin, unsigned int val)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++	uint32_t bit, data;
++	int bank;
++
++	if (!brcmstb_gpio_pin(sc, pin, &bank, &bit))
++		return (EINVAL);
++	GIO_LOCK(sc);
++	data = RD4(sc, GIO_DATA(bank));
++	if (val)
++		data |= bit;
++	else
++		data &= ~bit;
++	WR4(sc, GIO_DATA(bank), data);
++	GIO_UNLOCK(sc);
++	return (0);
++}
++
++static int
++brcmstb_gpio_pin_toggle(device_t dev, uint32_t pin)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++	int bank;
++	uint32_t bit;
++
++	if (!brcmstb_gpio_pin(sc, pin, &bank, &bit))
++		return (EINVAL);
++	GIO_LOCK(sc);
++	WR4(sc, GIO_DATA(bank), RD4(sc, GIO_DATA(bank)) ^ bit);
++	GIO_UNLOCK(sc);
++	return (0);
++}
++
++static int
++brcmstb_gpio_map_gpios(device_t bus, phandle_t dev, phandle_t gparent,
++    int gcells, pcell_t *gpios, uint32_t *pin, uint32_t *flags)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(bus);
++	int bank;
++	uint32_t bit;
++
++	if (gcells != 2)
++		return (ERANGE);
++	if (!brcmstb_gpio_pin(sc, gpios[0], &bank, &bit))
++		return (EINVAL);
++	*pin = gpios[0];
++	*flags = gpios[1];
++	return (0);
++}
++
++static phandle_t
++brcmstb_gpio_get_node(device_t bus, device_t dev)
++{
++
++	return (ofw_bus_get_node(bus));
++}
++
++static int
++brcmstb_gpio_probe(device_t dev)
++{
++
++	if (!ofw_bus_status_okay(dev))
++		return (ENXIO);
++	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0)
++		return (ENXIO);
++
++	device_set_desc(dev, "Broadcom STB GPIO");
++	return (BUS_PROBE_DEFAULT);
++}
++
++static int
++brcmstb_gpio_attach(device_t dev)
++{
++	struct brcmstb_gpio_softc *sc = device_get_softc(dev);
++	phandle_t node;
++	pcell_t widths[GIO_MAX_BANKS];
++	rman_res_t size;
++	ssize_t len;
++	int b, rid;
++
++	sc->dev = dev;
++	node = ofw_bus_get_node(dev);
++
++	len = OF_getencprop(node, "brcm,gpio-bank-widths", widths,
++	    sizeof(widths));
++	if (len <= 0 || (len % sizeof(pcell_t)) != 0) {
++		device_printf(dev, "no brcm,gpio-bank-widths\n");
++		return (ENXIO);
++	}
++	sc->nbanks = len / sizeof(pcell_t);
++	sc->direct = OF_hasprop(node, "brcm,gpio-direct");
++
++	rid = 0;
++	sc->res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid, RF_ACTIVE);
++	if (sc->res == NULL) {
++		device_printf(dev, "cannot map registers\n");
++		return (ENXIO);
++	}
++	size = rman_get_size(sc->res);
++	if (sc->nbanks * GIO_BANK_SIZE > size) {
++		device_printf(dev, "%d banks do not fit in %ju bytes\n",
++		    sc->nbanks, (uintmax_t)size);
++		goto fail;
++	}
++
++	for (b = 0; b < sc->nbanks; b++) {
++		if (widths[b] == 0 || widths[b] > 32) {
++			device_printf(dev, "bank %d: bad width %u\n", b,
++			    widths[b]);
++			goto fail;
++		}
++		sc->width[b] = widths[b];
++		if (sc->direct)
++			sc->first[b] = b * 32;
++		else
++			sc->first[b] = b == 0 ? 0 :
++			    sc->first[b - 1] + sc->width[b - 1];
++	}
++	sc->npins = sc->first[sc->nbanks - 1] + sc->width[sc->nbanks - 1];
++
++	mtx_init(&sc->mtx, device_get_nameunit(dev), NULL, MTX_SPIN);
++
++	if (bootverbose) {
++		for (b = 0; b < sc->nbanks; b++)
++			device_printf(dev, "bank %d: pins %u-%u, "
++			    "IODIR %08x DATA %08x ODEN %08x\n", b,
++			    sc->first[b], sc->first[b] + sc->width[b] - 1,
++			    RD4(sc, GIO_IODIR(b)), RD4(sc, GIO_DATA(b)),
++			    RD4(sc, GIO_ODEN(b)));
++	}
++
++	OF_device_register_xref(OF_xref_from_node(node), dev);
++
++	sc->busdev = gpiobus_add_bus(dev);
++	if (sc->busdev == NULL) {
++		device_printf(dev, "cannot add gpiobus\n");
++		mtx_destroy(&sc->mtx);
++		goto fail;
++	}
++
++	bus_attach_children(dev);
++	return (0);
++
++fail:
++	bus_release_resource(dev, SYS_RES_MEMORY, 0, sc->res);
++	return (ENXIO);
++}
++
++static int
++brcmstb_gpio_detach(device_t dev)
++{
++
++	return (EBUSY);
++}
++
++static device_method_t brcmstb_gpio_methods[] = {
++	DEVMETHOD(device_probe,		brcmstb_gpio_probe),
++	DEVMETHOD(device_attach,	brcmstb_gpio_attach),
++	DEVMETHOD(device_detach,	brcmstb_gpio_detach),
++
++	DEVMETHOD(gpio_get_bus,		brcmstb_gpio_get_bus),
++	DEVMETHOD(gpio_pin_max,		brcmstb_gpio_pin_max),
++	DEVMETHOD(gpio_pin_getname,	brcmstb_gpio_pin_getname),
++	DEVMETHOD(gpio_pin_getcaps,	brcmstb_gpio_pin_getcaps),
++	DEVMETHOD(gpio_pin_getflags,	brcmstb_gpio_pin_getflags),
++	DEVMETHOD(gpio_pin_setflags,	brcmstb_gpio_pin_setflags),
++	DEVMETHOD(gpio_pin_get,		brcmstb_gpio_pin_get),
++	DEVMETHOD(gpio_pin_set,		brcmstb_gpio_pin_set),
++	DEVMETHOD(gpio_pin_toggle,	brcmstb_gpio_pin_toggle),
++	DEVMETHOD(gpio_map_gpios,	brcmstb_gpio_map_gpios),
++
++	DEVMETHOD(ofw_bus_get_node,	brcmstb_gpio_get_node),
++
++	DEVMETHOD_END
++};
++
++static driver_t brcmstb_gpio_driver = {
++	"gpio",
++	brcmstb_gpio_methods,
++	sizeof(struct brcmstb_gpio_softc),
++};
++
++/*
++ * Early: regfix attaches at BUS_PASS_BUS, finds no GPIO controller, and
++ * retries at each later bus pass; mmc@1100000 asks for wl-on-reg at the
++ * default pass. Attaching here lets wl-on-reg register in between.
++ */
++EARLY_DRIVER_MODULE(brcmstb_gpio, simplebus, brcmstb_gpio_driver, 0, 0,
++    BUS_PASS_INTERRUPT + BUS_PASS_ORDER_LATE);
++MODULE_DEPEND(brcmstb_gpio, gpiobus, 1, 1, 1);
+diff --git a/sys/conf/files.arm64 b/sys/conf/files.arm64
+index 807796b8e..7b09dab53 100644
+--- a/sys/conf/files.arm64
++++ b/sys/conf/files.arm64
+@@ -601,6 +601,7 @@ arm/broadcom/bcm2835/bcm2838_pci.c			optional soc_brcm_bcm2838 fdt pci | \
+ arm/broadcom/bcm2835/bcm2712_l2intc.c			optional soc_brcm_bcm2712 fdt
+ arm/broadcom/bcm2835/bcm2712_mip.c			optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/bcm2712_sdhci.c			optional soc_brcm_bcm2712 sdhci fdt regulator clk
++arm/broadcom/bcm2835/brcmstb_gpio.c			optional soc_brcm_bcm2712 gpio fdt
+ arm/broadcom/bcm2835/rp1.c				optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/rp1_clk.c				optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/rp1_gpio.c				optional soc_brcm_bcm2712 gpio fdt pci
+-- 
+2.54.0
