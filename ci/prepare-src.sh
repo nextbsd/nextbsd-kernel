@@ -170,6 +170,17 @@ if [ "$TARGET" = amd64 ]; then
 	# VirtIOGraphics, which it does for a vtgpu-held virtio-gpu (patch 0110).
 	printf 'device\tvirtio_gpu\n' >> "$CONF"
 fi
+if [ "$TARGET" = arm64 ]; then
+	# The CAM-based MMC/SD/SDIO stack on arm64 (nextbsd-kernel#444). mmc(4)
+	# only enumerates memory cards; the Pi 5 family's Wi-Fi is an SDIO card
+	# on mmc@1100000, and its driver kext attaches to sdiob(4)'s function
+	# devices. SD cards attach as sdda(4) instead of mmcsd(4) (root mounts
+	# by UFS id, so the name does not matter). In NEXTBSD rather than only
+	# NEXTBSD-RPI5 because kexts build against the NEXTBSD kernel SDK, which
+	# must export sdiob and the sdio_*() helpers. amd64 keeps mmc(4) for its
+	# SD card readers.
+	printf 'options\tMMCCAM\n' >> "$CONF"
+fi
 
 # --------------------------------------------------------------- overlay ----
 # NextBSD-original sources (not freebsd-src), laid into the throwaway tree; the
