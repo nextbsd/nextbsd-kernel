@@ -1,0 +1,397 @@
+From 4fba5d74c64967adac7921f22de488d5c1477185 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <pkgdemonteam@gmail.com>
+Date: Sun, 29 Nov 2026 20:23:56 -0600
+Subject: [PATCH] bcm2712_uart: attach the Bluetooth UART and power the
+ Bluetooth core
+
+The Pi 5 family's Bluetooth controller (the CYW43455's Bluetooth core)
+hangs off the SoC's "uarta", serial@7d50c000, which is
+"brcm,bcm7271-uart": a 16550-class UART (reg-shift 2, 32-bit registers,
+96 MHz) with 16750-style automatic flow control. Nothing matched it, so
+only the debug console attached (nextbsd-kernel#445).
+
+This is ns8250 with three additions, in the shape of uart_dev_snps.c:
+
+- hardware RTS/CTS through MCR_AFE, so the link keeps up at 3 Mbaud;
+- the node's "default" pin configuration (gpio24-27 as uart0);
+- BT_ON (the bluetooth child's shutdown-gpios, gio 29), driven high once
+  every device has attached, and kept under dev.uart.N.bluetooth.power so
+  the host can power-cycle the core.
+
+The child's compatible, max-speed and firmware-provided local-bd-address
+are published under dev.uart.N.bluetooth for the userland H4 transport
+(btuart, nextbsd#765).
+---
+ sys/arm/broadcom/bcm2835/bcm2712_uart.c | 347 ++++++++++++++++++++++++
+ sys/conf/files.arm64                    |   1 +
+ 2 files changed, 348 insertions(+)
+ create mode 100644 sys/arm/broadcom/bcm2835/bcm2712_uart.c
+
+diff --git a/sys/arm/broadcom/bcm2835/bcm2712_uart.c b/sys/arm/broadcom/bcm2835/bcm2712_uart.c
+new file mode 100644
+index 000000000..c7fe42bda
+--- /dev/null
++++ b/sys/arm/broadcom/bcm2835/bcm2712_uart.c
+@@ -0,0 +1,347 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Bluetooth UART of the BCM2712 (Raspberry Pi 5 family).
++ *
++ * The SoC's "uarta" (serial@7d50c000, "brcm,bcm7271-uart") is a 16550-class
++ * UART with 32-byte FIFOs and 16750-style automatic flow control (MCR bit 5),
++ * clocked at 96 MHz. On every board in the family it is wired to the
++ * Bluetooth core of the CYW43455 combo chip, which the device tree describes
++ * as a "bluetooth" child node with the chip's shutdown GPIO (BT_ON, gio 29),
++ * its maximum UART speed and the board's Bluetooth address, written into the
++ * tree by the Pi firmware.
++ *
++ * This is ns8250 with three additions, in the shape of uart_dev_snps.c:
++ *
++ *  - hardware flow control through MCR_AFE, so RTS/CTS keep up at 3 Mbaud
++ *    without the tty layer in the loop (ns8250 has it switched off);
++ *  - the node's "default" pin configuration (gpio24-27 as uart0), applied
++ *    at attach;
++ *  - the Bluetooth core's power: BT_ON is driven high once every device has
++ *    attached (the GPIO controller may attach after this UART), and stays
++ *    under the control of dev.uart.N.bluetooth.power so the host side can
++ *    power-cycle the chip (a patched controller only reloads its ROM from
++ *    power-off).
++ *
++ * The chip's description is published under dev.uart.N.bluetooth for the
++ * userland HCI transport: compat, max_speed and bdaddr. The transport (HCI
++ * reset, patch RAM, baud switch, H4 framing into ng_hci) is userland's.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/bus.h>
++#include <sys/kernel.h>
++#include <sys/module.h>
++#include <sys/sysctl.h>
++#include <sys/gpio.h>
++#include <machine/bus.h>
++
++#include <dev/uart/uart.h>
++#include <dev/uart/uart_cpu.h>
++#include <dev/uart/uart_bus.h>
++#include <dev/uart/uart_cpu_fdt.h>
++#include <dev/uart/uart_dev_ns8250.h>
++#include <dev/ic/ns16550.h>
++
++#include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/ofw_bus_subr.h>
++#include <dev/fdt/fdt_pinctrl.h>
++#include <dev/gpio/gpiobusvar.h>
++
++#include "uart_if.h"
++
++/* 16750-style auto flow control: auto-CTS, and auto-RTS while MCR_RTS. */
++#define	BCM2712_UART_MCR_AFE	0x20
++
++struct bcm2712_uart_softc {
++	struct ns8250_softc	ns8250;
++
++	phandle_t		bt_node;	/* the "bluetooth" child, or 0 */
++	gpio_pin_t		bt_shutdown;	/* BT_ON */
++	int			bt_power;
++	uint32_t		bt_max_speed;
++	char			bt_compat[64];
++	char			bt_bdaddr[18];
++	struct intr_config_hook	bt_hook;
++};
++
++static int
++bcm2712_uart_bus_attach(struct uart_softc *sc)
++{
++	int error;
++
++	error = ns8250_bus_attach(sc);
++	if (error != 0)
++		return (error);
++	/* ns8250 leaves automatic flow control off; this block has it. */
++	sc->sc_hwiflow = 1;
++	sc->sc_hwoflow = 1;
++	return (0);
++}
++
++static int
++bcm2712_uart_bus_ioctl(struct uart_softc *sc, int request, intptr_t data)
++{
++	struct ns8250_softc *ns8250 = (struct ns8250_softc *)sc;
++	struct uart_bas *bas = &sc->sc_bas;
++
++	switch (request) {
++	case UART_IOCTL_IFLOW:
++	case UART_IOCTL_OFLOW:
++		/*
++		 * One bit covers both directions. Auto-RTS also needs MCR_RTS
++		 * set; ns8250's setsig rewrites MCR from ns8250->mcr, so the
++		 * bit is kept there.
++		 */
++		uart_lock(sc->sc_hwmtx);
++		if (data)
++			ns8250->mcr |= BCM2712_UART_MCR_AFE | MCR_RTS;
++		else
++			ns8250->mcr &= ~BCM2712_UART_MCR_AFE;
++		uart_setreg(bas, REG_MCR, ns8250->mcr);
++		uart_barrier(bas);
++		uart_unlock(sc->sc_hwmtx);
++		return (0);
++	default:
++		return (ns8250_bus_ioctl(sc, request, data));
++	}
++}
++
++static kobj_method_t bcm2712_uart_methods[] = {
++	KOBJMETHOD(uart_probe,		ns8250_bus_probe),
++	KOBJMETHOD(uart_attach,		bcm2712_uart_bus_attach),
++	KOBJMETHOD(uart_detach,		ns8250_bus_detach),
++	KOBJMETHOD(uart_flush,		ns8250_bus_flush),
++	KOBJMETHOD(uart_getsig,		ns8250_bus_getsig),
++	KOBJMETHOD(uart_ioctl,		bcm2712_uart_bus_ioctl),
++	KOBJMETHOD(uart_ipend,		ns8250_bus_ipend),
++	KOBJMETHOD(uart_param,		ns8250_bus_param),
++	KOBJMETHOD(uart_receive,	ns8250_bus_receive),
++	KOBJMETHOD(uart_setsig,		ns8250_bus_setsig),
++	KOBJMETHOD(uart_transmit,	ns8250_bus_transmit),
++	KOBJMETHOD(uart_txbusy,		ns8250_bus_txbusy),
++	KOBJMETHOD(uart_grab,		ns8250_bus_grab),
++	KOBJMETHOD(uart_ungrab,		ns8250_bus_ungrab),
++	KOBJMETHOD_END
++};
++
++static struct uart_class uart_bcm2712_class = {
++	"bcm7271",
++	bcm2712_uart_methods,
++	sizeof(struct bcm2712_uart_softc),
++	.uc_ops = &uart_ns8250_ops,
++	.uc_range = 8,
++	.uc_rclk = 96000000,
++	.uc_rshift = 2,
++	.uc_riowidth = 4,
++};
++
++static struct ofw_compat_data compat_data[] = {
++	{ "brcm,bcm7271-uart",	(uintptr_t)&uart_bcm2712_class },
++	{ NULL,			(uintptr_t)NULL }
++};
++UART_FDT_CLASS(compat_data);
++
++/* Drive BT_ON. Off first when switching on, so the core restarts clean. */
++static int
++bcm2712_uart_bt_set_power(struct bcm2712_uart_softc *sc, int on)
++{
++	int error;
++
++	if (sc->bt_shutdown == NULL)
++		return (ENXIO);
++	error = gpio_pin_setflags(sc->bt_shutdown, GPIO_PIN_OUTPUT);
++	if (error != 0)
++		return (error);
++	if (on) {
++		(void)gpio_pin_set_active(sc->bt_shutdown, false);
++		pause("btoff", hz / 50);		/* 20 ms */
++	}
++	error = gpio_pin_set_active(sc->bt_shutdown, on != 0);
++	if (error != 0)
++		return (error);
++	if (on)
++		pause("bton", hz / 10);		/* the ROM boots in ~50 ms */
++	sc->bt_power = on != 0;
++	return (0);
++}
++
++static int
++bcm2712_uart_bt_power_sysctl(SYSCTL_HANDLER_ARGS)
++{
++	struct bcm2712_uart_softc *sc = arg1;
++	int error, on;
++
++	on = sc->bt_power;
++	error = sysctl_handle_int(oidp, &on, 0, req);
++	if (error != 0 || req->newptr == NULL)
++		return (error);
++	return (bcm2712_uart_bt_set_power(sc, on));
++}
++
++/*
++ * After every device has attached: the GPIO controller behind BT_ON is not
++ * ordered before this UART.
++ */
++static void
++bcm2712_uart_bt_hook(void *arg)
++{
++	struct bcm2712_uart_softc *sc = arg;
++	device_t dev = sc->ns8250.base.sc_dev;
++	int error;
++
++	config_intrhook_disestablish(&sc->bt_hook);
++	error = gpio_pin_get_by_ofw_property(dev, sc->bt_node,
++	    "shutdown-gpios", &sc->bt_shutdown);
++	if (error != 0) {
++		device_printf(dev, "Bluetooth: no shutdown-gpios pin (%d); "
++		    "the core stays as the firmware left it\n", error);
++		sc->bt_shutdown = NULL;
++		return;
++	}
++	error = bcm2712_uart_bt_set_power(sc, 1);
++	if (error != 0)
++		device_printf(dev, "Bluetooth: cannot drive BT_ON (%d)\n",
++		    error);
++	else if (bootverbose)
++		device_printf(dev, "Bluetooth core powered\n");
++}
++
++static void
++bcm2712_uart_bt_init(device_t dev, struct bcm2712_uart_softc *sc)
++{
++	struct sysctl_ctx_list *ctx;
++	struct sysctl_oid *tree;
++	phandle_t node, child;
++	uint8_t a[6];
++
++	node = ofw_bus_get_node(dev);
++	for (child = OF_child(node); child != 0; child = OF_peer(child)) {
++		if (OF_hasprop(child, "compatible") &&
++		    ofw_bus_node_status_okay(child))
++			break;
++	}
++	if (child == 0)
++		return;
++	sc->bt_node = child;
++	if (OF_getprop(child, "compatible", sc->bt_compat,
++	    sizeof(sc->bt_compat) - 1) <= 0)
++		sc->bt_compat[0] = '\0';
++	if (OF_getencprop(child, "max-speed", &sc->bt_max_speed,
++	    sizeof(sc->bt_max_speed)) <= 0)
++		sc->bt_max_speed = 0;
++	/* Little-endian in the tree; zeros when the firmware left none. */
++	if (OF_getprop(child, "local-bd-address", a, sizeof(a)) ==
++	    sizeof(a) && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) != 0)
++		snprintf(sc->bt_bdaddr, sizeof(sc->bt_bdaddr),
++		    "%02x:%02x:%02x:%02x:%02x:%02x",
++		    a[5], a[4], a[3], a[2], a[1], a[0]);
++
++	ctx = device_get_sysctl_ctx(dev);
++	tree = SYSCTL_ADD_NODE(ctx, SYSCTL_CHILDREN(device_get_sysctl_tree(dev)),
++	    OID_AUTO, "bluetooth", CTLFLAG_RD | CTLFLAG_MPSAFE, NULL,
++	    "Bluetooth controller on this UART");
++	SYSCTL_ADD_STRING(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "compat",
++	    CTLFLAG_RD, sc->bt_compat, 0, "Controller's compatible string");
++	SYSCTL_ADD_U32(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "max_speed",
++	    CTLFLAG_RD, &sc->bt_max_speed, 0, "Highest UART speed, bit/s");
++	SYSCTL_ADD_STRING(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "bdaddr",
++	    CTLFLAG_RD, sc->bt_bdaddr, 0, "Board's Bluetooth address");
++	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "power",
++	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
++	    bcm2712_uart_bt_power_sysctl, "I",
++	    "Controller power (BT_ON); 0 then 1 power-cycles it");
++
++	sc->bt_hook.ich_func = bcm2712_uart_bt_hook;
++	sc->bt_hook.ich_arg = sc;
++	if (config_intrhook_establish(&sc->bt_hook) != 0)
++		bcm2712_uart_bt_hook(sc);
++}
++
++static int
++bcm2712_uart_probe(device_t dev)
++{
++	struct bcm2712_uart_softc *sc;
++	struct uart_class *uart_class;
++	phandle_t node;
++	uint32_t shift, iowidth, clock;
++	int error;
++
++	if (!ofw_bus_status_okay(dev))
++		return (ENXIO);
++	uart_class = (struct uart_class *)ofw_bus_search_compatible(dev,
++	    compat_data)->ocd_data;
++	if (uart_class == NULL)
++		return (ENXIO);
++
++	sc = device_get_softc(dev);
++	sc->ns8250.base.sc_class = uart_class;
++
++	node = ofw_bus_get_node(dev);
++	if (OF_getencprop(node, "reg-shift", &shift, sizeof(shift)) <= 0)
++		shift = uart_class->uc_rshift;
++	if (OF_getencprop(node, "reg-io-width", &iowidth,
++	    sizeof(iowidth)) <= 0)
++		iowidth = uart_class->uc_riowidth;
++	if (OF_getencprop(node, "clock-frequency", &clock,
++	    sizeof(clock)) <= 0)
++		clock = uart_class->uc_rclk;
++
++	error = uart_bus_probe(dev, (int)shift, (int)iowidth, (int)clock,
++	    0, 0, 0);
++	if (error > 0)
++		return (error);
++	device_set_desc(dev, "BCM2712 Bluetooth UART");
++	return (BUS_PROBE_VENDOR);
++}
++
++static int
++bcm2712_uart_attach(device_t dev)
++{
++	struct bcm2712_uart_softc *sc;
++	int error;
++
++	/* gpio24-27 as uart0; a no-op if the pin controller did it already. */
++	(void)fdt_pinctrl_configure_by_name(dev, "default");
++
++	error = uart_bus_attach(dev);
++	if (error != 0)
++		return (error);
++	sc = device_get_softc(dev);
++	bcm2712_uart_bt_init(dev, sc);
++	return (0);
++}
++
++static int
++bcm2712_uart_detach(device_t dev)
++{
++	struct bcm2712_uart_softc *sc;
++	int error;
++
++	sc = device_get_softc(dev);
++	error = uart_bus_detach(dev);
++	if (error != 0)
++		return (error);
++	if (sc->bt_shutdown != NULL) {
++		(void)gpio_pin_set_active(sc->bt_shutdown, false);
++		gpio_pin_release(sc->bt_shutdown);
++		sc->bt_shutdown = NULL;
++	}
++	return (0);
++}
++
++static device_method_t bcm2712_uart_bus_methods[] = {
++	DEVMETHOD(device_probe,		bcm2712_uart_probe),
++	DEVMETHOD(device_attach,	bcm2712_uart_attach),
++	DEVMETHOD(device_detach,	bcm2712_uart_detach),
++	DEVMETHOD_END
++};
++
++static driver_t bcm2712_uart_driver = {
++	uart_driver_name,
++	bcm2712_uart_bus_methods,
++	sizeof(struct bcm2712_uart_softc)
++};
++
++DRIVER_MODULE(uart_bcm2712, simplebus, bcm2712_uart_driver, 0, 0);
+diff --git a/sys/conf/files.arm64 b/sys/conf/files.arm64
+index 807796b8e..ee78d3867 100644
+--- a/sys/conf/files.arm64
++++ b/sys/conf/files.arm64
+@@ -598,6 +598,7 @@ arm/broadcom/bcm2835/bcm2836.c				optional soc_brcm_bcm2837 fdt | soc_brcm_bcm28
+ arm/broadcom/bcm2835/bcm283x_dwc_fdt.c			optional dwcotg fdt soc_brcm_bcm2837 | dwcotg fdt soc_brcm_bcm2838
+ arm/broadcom/bcm2835/bcm2838_pci.c			optional soc_brcm_bcm2838 fdt pci | \
+ 	soc_brcm_bcm2712 fdt pci
++arm/broadcom/bcm2835/bcm2712_uart.c			optional soc_brcm_bcm2712 uart fdt gpio
+ arm/broadcom/bcm2835/bcm2712_l2intc.c			optional soc_brcm_bcm2712 fdt
+ arm/broadcom/bcm2835/bcm2712_mip.c			optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/bcm2712_sdhci.c			optional soc_brcm_bcm2712 sdhci fdt regulator clk
+-- 
+2.50.1
+
