@@ -108,3 +108,4 @@
 0116-bcm2712_pinctrl-mux-the-BCM2712-GPIO-pins.patch
 0117-mmccam-SDIO-cards-run-4-bit-at-25-MHz.patch
 0118-sdio-sdhci_fdt-hosts-sdiob-sdiob-describes-functions.patch
+0119-bcm2712_uart-attach-the-Bluetooth-UART-and-power-the.patch
