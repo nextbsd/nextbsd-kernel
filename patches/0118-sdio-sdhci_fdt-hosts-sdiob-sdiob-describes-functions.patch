@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <pkgdemonteam@gmail.com>
+Date: Sun, 29 Nov 2026 20:45:00 -0600
+Subject: [PATCH] sdio: sdhci_fdt hosts sdiob; sdiob describes its functions
+
+Two things stood between an SDIO card on an sdhci_fdt controller and a
+driver (nextbsd-kernel#444):
+
+- sdiob(4) adds itself under the SIM's device with BUS_ADD_CHILD, and
+  sdhci_fdt had no bus_add_child method, so the first SDIO card found
+  panicked the kernel ("sdhci_bcm27121: bus_add_child is not
+  implemented, name 'sdiob'"). sdhci_acpi, dwmmc and aw_mmc already use
+  bus_generic_add_child.
+
+- sdiob's function devices carried no pnpinfo and no device-tree node,
+  so devinfo showed four "unknown" children and nothing could match a
+  driver to them. Functions now report "vendor= device= class=
+  function=" and their location, and, as in Linux's binding, the host
+  controller's child node whose reg is the function number (wifi@1 for
+  F1 on a Pi 5) becomes that function's ofw_bus node. That is what lets
+  the kernel's device-tree matcher autoload a Wi-Fi kext for it.
+---
+diff --git a/sys/dev/sdhci/sdhci_fdt.c b/sys/dev/sdhci/sdhci_fdt.c
+index efc12b54e..97532a0b6 100644
+--- a/sys/dev/sdhci/sdhci_fdt.c
++++ b/sys/dev/sdhci/sdhci_fdt.c
+@@ -490,6 +490,7 @@ static device_method_t sdhci_fdt_methods[] = {
+ 	DEVMETHOD(device_detach,	sdhci_fdt_detach),
+ 
+ 	/* Bus interface */
++	DEVMETHOD(bus_add_child,	bus_generic_add_child),
+ 	DEVMETHOD(bus_read_ivar,	sdhci_generic_read_ivar),
+ 	DEVMETHOD(bus_write_ivar,	sdhci_generic_write_ivar),
+ 
+diff --git a/sys/dev/sdio/sdiob.c b/sys/dev/sdio/sdiob.c
+index cb2cc0da6..f1aa9e4cb 100644
+--- a/sys/dev/sdio/sdiob.c
++++ b/sys/dev/sdio/sdiob.c
+@@ -62,6 +62,8 @@
+  * messages from MMCCAM to newbus and back.
+  */
+ 
++#include "opt_platform.h"
++
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/types.h>
+@@ -72,6 +74,13 @@
+ #include <sys/malloc.h>
+ #include <sys/module.h>
+ #include <sys/mutex.h>
++#include <sys/sbuf.h>
++
++#ifdef FDT
++#include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/ofw_bus_subr.h>
++#include <dev/ofw/openfirm.h>
++#endif
+ 
+ #include <cam/cam.h>
+ #include <cam/cam_ccb.h>
+@@ -116,6 +125,14 @@ struct sdiob_softc {
+ 	/* Newbus side. */
+ 	device_t			dev;	/* Ourselves. */
+ 	device_t			child[8];
++#ifdef FDT
++	/*
++	 * A function's device-tree node: the host controller's child whose
++	 * reg is the function number (Linux's binding, e.g. wifi@1 for F1).
++	 */
++	struct ofw_bus_devinfo		obd[8];
++	bool				obd_valid[8];
++#endif
+ };
+ 
+ /* -------------------------------------------------------------------------- */
+@@ -532,6 +549,68 @@ sdiob_write_ivar(device_t dev, device_t child, int which, uintptr_t value)
+  * implementing SDIO).
+  */
+ 
++#ifdef FDT
++static void
++sdiob_find_nodes(struct sdiob_softc *sc, device_t dev)
++{
++	phandle_t child, node;
++	pcell_t reg;
++	int i;
++
++	node = ofw_bus_get_node(device_get_parent(dev));
++	if (node <= 0)
++		return;
++	for (child = OF_child(node); child != 0; child = OF_peer(child)) {
++		if (OF_getencprop(child, "reg", &reg, sizeof(reg)) <= 0)
++			continue;
++		i = reg;
++		if (i < 1 || i >= sc->cardinfo.num_funcs || i >= 8 ||
++		    sc->obd_valid[i])
++			continue;
++		if (ofw_bus_gen_setup_devinfo(&sc->obd[i], child) != 0)
++			continue;
++		sc->obd_valid[i] = true;
++	}
++}
++
++static const struct ofw_bus_devinfo *
++sdiob_get_devinfo(device_t bus, device_t child)
++{
++	struct sdiob_softc *sc;
++	struct sdio_func *f;
++
++	sc = device_get_softc(bus);
++	f = device_get_ivars(child);
++	if (sc == NULL || f == NULL || f->fn >= 8 || !sc->obd_valid[f->fn])
++		return (NULL);
++	return (&sc->obd[f->fn]);
++}
++#endif
++
++static int
++sdiob_child_pnpinfo(device_t dev, device_t child, struct sbuf *sb)
++{
++	struct sdio_func *f;
++
++	f = device_get_ivars(child);
++	if (f == NULL)
++		return (0);
++	sbuf_printf(sb, "vendor=0x%04x device=0x%04x class=0x%02x function=%u",
++	    f->vendor, f->device, f->class, f->fn);
++	return (0);
++}
++
++static int
++sdiob_child_location(device_t dev, device_t child, struct sbuf *sb)
++{
++	struct sdio_func *f;
++
++	f = device_get_ivars(child);
++	if (f != NULL)
++		sbuf_printf(sb, "function=%u", f->fn);
++	return (0);
++}
++
+ static int
+ sdiob_probe(device_t dev)
+ {
+@@ -569,6 +648,10 @@ sdiob_attach(device_t dev)
+ 		device_set_ivars(sc->child[i], &sc->cardinfo.f[i]);
+ 	}
+ 
++#ifdef FDT
++	sdiob_find_nodes(sc, dev);
++#endif
++
+ 	/*
+ 	 * No one will ever attach to F0; we do the above to have a "device"
+ 	 * to talk to in a general way in the code.
+@@ -623,6 +706,18 @@ static device_method_t sdiob_methods[] = {
+ 	DEVMETHOD(bus_driver_added,	bus_generic_driver_added),
+ 	DEVMETHOD(bus_read_ivar,	sdiob_read_ivar),
+ 	DEVMETHOD(bus_write_ivar,	sdiob_write_ivar),
++	DEVMETHOD(bus_child_pnpinfo,	sdiob_child_pnpinfo),
++	DEVMETHOD(bus_child_location,	sdiob_child_location),
++
++#ifdef FDT
++	/* ofw_bus interface: a function's own device-tree node. */
++	DEVMETHOD(ofw_bus_get_devinfo,	sdiob_get_devinfo),
++	DEVMETHOD(ofw_bus_get_compat,	ofw_bus_gen_get_compat),
++	DEVMETHOD(ofw_bus_get_model,	ofw_bus_gen_get_model),
++	DEVMETHOD(ofw_bus_get_name,	ofw_bus_gen_get_name),
++	DEVMETHOD(ofw_bus_get_node,	ofw_bus_gen_get_node),
++	DEVMETHOD(ofw_bus_get_type,	ofw_bus_gen_get_type),
++#endif
+ 
+ 	/* SDIO interface. */
+ 	DEVMETHOD(sdio_read_direct,	sdiob_read_direct),
+-- 
+2.54.0

@@ -106,3 +106,5 @@
 0113-NextBSD-an-ostype-jail-parameter-so-FreeBSD-jails-sa.patch
 0115-brcmstb_gpio-drive-the-BCM2712-GIO-GPIO-blocks.patch
 0116-bcm2712_pinctrl-mux-the-BCM2712-GPIO-pins.patch
+0117-mmccam-SDIO-cards-run-4-bit-at-25-MHz.patch
+0118-sdio-sdhci_fdt-hosts-sdiob-sdiob-describes-functions.patch
