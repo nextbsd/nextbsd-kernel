@@ -1,0 +1,435 @@
+From 0bc7fc8c40308c8a63edbe54013d196880c17ae6 Mon Sep 17 00:00:00 2001
+From: pkgdemon <pkgdemonteam@gmail.com>
+Date: Sun, 29 Nov 2026 18:51:44 -0600
+Subject: [PATCH] NextBSD: hdac leaves DSP/SoundWire controllers to the SOF
+ driver
+
+On recent Intel laptops the speakers and microphones sit behind the HDA
+controller's audio DSP, on SoundWire links or PCH digital microphones,
+not on an HDA codec. hdac attaches to such a controller (the XPS 13 9320,
+ADL-P 8086:51c8), finds no codecs, and keeps the device: pci(4) offers a
+driver loaded later only devices nobody has attached, so a SOF kext would
+never see it.
+
+hdac_probe() now returns ENXIO for a DSP-capable controller when the new
+loader tunable hw.snd.hdac.dsp_driver says SOF should own it. The values
+follow Linux's snd_intel_dspcfg dsp_driver parameter:
+
+  0  auto: decline a listed controller when the BIOS left the DSP enabled
+     (PCI subclass audio, or HDA with prog-if 0x80) and the firmware
+     describes an enabled SoundWire link under its ACPI node (MIPI DisCo
+     mipi-sdw-master-count, minus links whose intel-quirk-mask disables
+     them) or a DMIC endpoint in NHLT
+  1  legacy: hdac attaches as before (the default)
+  3  SOF: decline every listed controller
+
+2 (SST), 4 (AVS) and other values behave like 1. Only controllers in
+hdac_dsp_devices[] are ever declined; the list holds ADL-P 8086:51c8 and
+grows with more machines. The default is 1, so nothing changes on any
+machine until the tunable is set.
+
+A decline is logged once per device:
+
+  hdac0: DSP/SoundWire machine (SoundWire links 0x7), leaving 8086:51c8
+  to the SOF driver (hw.snd.hdac.dsp_driver=1 to keep hdac)
+
+and bootverbose logs the auto-mode inputs (PCI class, link mask, NHLT
+DMIC). The ACPI checks are under DEV_ACPI; the snd_hda module Makefile
+gains acpi_if.h and opt_acpi.h for it.
+
+nextbsd/nextbsd-kernel#426
+---
+ sys/dev/sound/pci/hda/hdac.c          | 336 +++++++++++++++++++++++++-
+ sys/modules/sound/driver/hda/Makefile |   1 +
+ 2 files changed, 336 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/sound/pci/hda/hdac.c b/sys/dev/sound/pci/hda/hdac.c
+index 10bda939d..f3f85cc62 100644
+--- a/sys/dev/sound/pci/hda/hdac.c
++++ b/sys/dev/sound/pci/hda/hdac.c
+@@ -34,6 +34,7 @@
+ 
+ #ifdef HAVE_KERNEL_OPTION_HEADERS
+ #include "opt_snd.h"
++#include "opt_acpi.h"
+ #endif
+ 
+ #include <dev/sound/pcm/sound.h>
+@@ -49,6 +50,11 @@
+ #include <dev/sound/pci/hda/hda_reg.h>
+ #include <dev/sound/pci/hda/hdac.h>
+ 
++#ifdef DEV_ACPI
++#include <contrib/dev/acpica/include/acpi.h>
++#include <dev/acpica/acpivar.h>
++#endif
++
+ #define HDA_DRV_TEST_REV	"20120126_0002"
+ 
+ #define hdac_lock(sc)		mtx_lock(&(sc)->lock)
+@@ -1073,6 +1079,326 @@ hdac_send_command(struct hdac_softc *sc, nid_t cad, uint32_t verb)
+  * Device Methods
+  ****************************************************************************/
+ 
++/****************************************************************************
++ * DSP hand-off (NextBSD)
++ *
++ * Recent Intel HDA controllers carry an audio DSP. On many laptops built on
++ * them the speakers and microphones sit behind that DSP, on SoundWire links
++ * or on PCH digital microphones, rather than on an HDA codec. hdac can attach
++ * to such a controller but finds no codecs, and once it has attached a DSP
++ * driver loaded later is never offered the device. So hdac_probe() can
++ * decline a DSP-capable controller and leave it to the SOF driver.
++ *
++ * hw.snd.hdac.dsp_driver (loader tunable) picks the owner. The values are
++ * those of Linux's snd_intel_dspcfg dsp_driver parameter, so reports from
++ * either system read the same way:
++ *
++ *   0  auto: decline only when the firmware describes a DSP machine
++ *   1  legacy: hdac attaches as it always has (the default)
++ *   3  SOF: decline every controller in hdac_dsp_devices[]
++ *
++ * NextBSD has no SST (2) or AVS (4) driver; those values, and any other,
++ * behave like 1. Controllers that are not in hdac_dsp_devices[] are never
++ * declined, whatever the value.
++ *
++ * In auto mode a listed controller is declined when the BIOS left the DSP
++ * enabled (PCI subclass audio, or subclass HDA with prog-if 0x80) and the
++ * firmware describes something only the DSP can drive: an enabled
++ * SoundWire link under the controller's ACPI node, or a DMIC endpoint in
++ * the NHLT table. A DSP-enabled controller with neither (an HDA codec
++ * laptop) stays with hdac.
++ ****************************************************************************/
++#define HDAC_DSP_DRIVER_AUTO	0
++#define HDAC_DSP_DRIVER_LEGACY	1
++#define HDAC_DSP_DRIVER_SOF	3
++
++static SYSCTL_NODE(_hw_snd, OID_AUTO, hdac, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
++    "HDA controller driver");
++
++static int hdac_dsp_driver = HDAC_DSP_DRIVER_LEGACY;
++SYSCTL_INT(_hw_snd_hdac, OID_AUTO, dsp_driver, CTLFLAG_RDTUN,
++    &hdac_dsp_driver, 0,
++    "Owner of DSP-capable Intel controllers: 0 auto, 1 hdac, 3 SOF");
++
++/* Controllers a SOF driver can own. T24 (more machines) extends this. */
++static const uint32_t hdac_dsp_devices[] = {
++	HDA_INTEL_ALLKP1,		/* Alder Lake-P, 8086:51c8 */
++};
++
++#ifdef DEV_ACPI
++/* NHLT endpoint link types. */
++#define HDAC_NHLT_LINK_DMIC	2
++/* Size of the standard ACPI table header that starts NHLT. */
++#define HDAC_ACPI_HDR_LEN	36
++
++/*
++ * Does an NHLT table (tbl, len bytes) list a DMIC endpoint? After the ACPI
++ * header comes a one-byte endpoint count, then the endpoints, each starting
++ * with its own 32-bit length and a one-byte link type.
++ */
++static bool
++hdac_nhlt_has_dmic(const uint8_t *tbl, size_t len)
++{
++	size_t off;
++	uint32_t elen;
++	int i, n;
++
++	off = HDAC_ACPI_HDR_LEN;
++	if (len < off + 1)
++		return (false);
++	n = tbl[off++];
++	for (i = 0; i < n; i++) {
++		if (len - off < 5)
++			return (false);
++		elen = le32dec(tbl + off);
++		if (elen < 5 || elen > len - off)
++			return (false);
++		if (tbl[off + 4] == HDAC_NHLT_LINK_DMIC)
++			return (true);
++		off += elen;
++	}
++	return (false);
++}
++
++/* _ADR of the SoundWire controller below the HDA controller: link type 4. */
++#define HDAC_SDW_ADR_TYPE(adr)	(((adr) >> 28) & 0xf)
++#define HDAC_SDW_LINK_TYPE	4
++#define HDAC_SDW_MAX_LINKS	8
++/* "intel-quirk-mask" bit: the BIOS disabled this link. */
++#define HDAC_SDW_QUIRK_BUS_DISABLE	(1 << 1)
++
++/* _DSD device properties, daffd814-6eba-4d8c-8a91-bc9bbf4aa301. */
++static const uint8_t hdac_dsd_prop_uuid[16] = {
++	0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d,
++	0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01,
++};
++/* _DSD hierarchical data extension, dbb8e3e6-5886-4ba6-8795-1319f52a966b. */
++static const uint8_t hdac_dsd_hier_uuid[16] = {
++	0xe6, 0xe3, 0xb8, 0xdb, 0x86, 0x58, 0xa6, 0x4b,
++	0x87, 0x95, 0x13, 0x19, 0xf5, 0x2a, 0x96, 0x6b,
++};
++
++/* The package that follows uuid in a _DSD-shaped package, or NULL. */
++static const ACPI_OBJECT *
++hdac_dsd_section(const ACPI_OBJECT *dsd, const uint8_t *uuid)
++{
++	const ACPI_OBJECT *u, *v;
++	UINT32 i;
++
++	if (dsd == NULL || dsd->Type != ACPI_TYPE_PACKAGE)
++		return (NULL);
++	for (i = 0; i + 1 < dsd->Package.Count; i += 2) {
++		u = &dsd->Package.Elements[i];
++		v = &dsd->Package.Elements[i + 1];
++		if (u->Type == ACPI_TYPE_BUFFER && u->Buffer.Length == 16 &&
++		    memcmp(u->Buffer.Pointer, uuid, 16) == 0 &&
++		    v->Type == ACPI_TYPE_PACKAGE)
++			return (v);
++	}
++	return (NULL);
++}
++
++/* The value of the { name, value } pair in a _DSD section, or NULL. */
++static const ACPI_OBJECT *
++hdac_dsd_value(const ACPI_OBJECT *sect, const char *name)
++{
++	const ACPI_OBJECT *e;
++	UINT32 i;
++
++	if (sect == NULL)
++		return (NULL);
++	for (i = 0; i < sect->Package.Count; i++) {
++		e = &sect->Package.Elements[i];
++		if (e->Type == ACPI_TYPE_PACKAGE && e->Package.Count == 2 &&
++		    e->Package.Elements[0].Type == ACPI_TYPE_STRING &&
++		    strcmp(e->Package.Elements[0].String.Pointer, name) == 0)
++			return (&e->Package.Elements[1]);
++	}
++	return (NULL);
++}
++
++static ACPI_STATUS
++hdac_sdw_find(ACPI_HANDLE h, UINT32 level, void *ctx, void **ret)
++{
++	UINT32 adr;
++
++	if (ACPI_SUCCESS(acpi_GetInteger(h, "_ADR", &adr)) &&
++	    HDAC_SDW_ADR_TYPE(adr) == HDAC_SDW_LINK_TYPE) {
++		*(ACPI_HANDLE *)ctx = h;
++		return (AE_CTRL_TERMINATE);
++	}
++	return (AE_OK);
++}
++
++/*
++ * Is "intel-quirk-mask" of SoundWire link `link' (a data-only subnode of
++ * the SoundWire controller, named in the hierarchical _DSD section) marking
++ * it disabled?
++ */
++static bool
++hdac_sdw_link_disabled(ACPI_HANDLE sdw, const ACPI_OBJECT *hier, int link)
++{
++	ACPI_BUFFER buf;
++	ACPI_HANDLE h;
++	const ACPI_OBJECT *ref, *q;
++	char name[48];
++	bool disabled;
++
++	snprintf(name, sizeof(name), "mipi-sdw-link-%d-subproperties", link);
++	ref = hdac_dsd_value(hier, name);
++	if (ref == NULL || ref->Type != ACPI_TYPE_STRING ||
++	    ACPI_FAILURE(AcpiGetHandle(sdw, ref->String.Pointer, &h)))
++		return (false);
++	buf.Pointer = NULL;
++	buf.Length = ACPI_ALLOCATE_BUFFER;
++	if (ACPI_FAILURE(AcpiEvaluateObject(h, NULL, NULL, &buf)))
++		return (false);
++	q = hdac_dsd_value(hdac_dsd_section(buf.Pointer, hdac_dsd_prop_uuid),
++	    "intel-quirk-mask");
++	disabled = q != NULL && q->Type == ACPI_TYPE_INTEGER &&
++	    (q->Integer.Value & HDAC_SDW_QUIRK_BUS_DISABLE) != 0;
++	AcpiOsFree(buf.Pointer);
++	return (disabled);
++}
++
++/*
++ * The enabled SoundWire links the firmware describes under this HDA
++ * controller (MIPI DisCo for SoundWire: a child device with a link-type-4
++ * _ADR whose _DSD gives mipi-sdw-master-count), as a bit mask.
++ */
++static uint32_t
++hdac_sdw_link_mask(ACPI_HANDLE hdas)
++{
++	ACPI_BUFFER buf;
++	ACPI_HANDLE sdw;
++	const ACPI_OBJECT *props, *hier, *cnt;
++	UINT32 sta;
++	uint32_t mask;
++	int i;
++
++	sdw = NULL;
++	AcpiWalkNamespace(ACPI_TYPE_DEVICE, hdas, 1, hdac_sdw_find, NULL,
++	    &sdw, NULL);
++	if (sdw == NULL)
++		return (0);
++	if (ACPI_SUCCESS(acpi_GetInteger(sdw, "_STA", &sta)) &&
++	    (sta & ACPI_STA_DEVICE_PRESENT) == 0)
++		return (0);
++	buf.Pointer = NULL;
++	buf.Length = ACPI_ALLOCATE_BUFFER;
++	if (ACPI_FAILURE(AcpiEvaluateObject(sdw, "_DSD", NULL, &buf)))
++		return (0);
++	props = hdac_dsd_section(buf.Pointer, hdac_dsd_prop_uuid);
++	hier = hdac_dsd_section(buf.Pointer, hdac_dsd_hier_uuid);
++	cnt = hdac_dsd_value(props, "mipi-sdw-master-count");
++	mask = 0;
++	if (cnt != NULL && cnt->Type == ACPI_TYPE_INTEGER &&
++	    cnt->Integer.Value <= HDAC_SDW_MAX_LINKS) {
++		for (i = 0; i < (int)cnt->Integer.Value; i++)
++			if (!hdac_sdw_link_disabled(sdw, hier, i))
++				mask |= 1u << i;
++	}
++	AcpiOsFree(buf.Pointer);
++	return (mask);
++}
++
++/* Does the NHLT table list a DMIC endpoint? */
++static bool
++hdac_acpi_nhlt_has_dmic(void)
++{
++	ACPI_TABLE_HEADER *hdr;
++	bool dmic;
++
++	if (ACPI_FAILURE(AcpiGetTable(ACPI_SIG_NHLT, 1, &hdr)))
++		return (false);
++	dmic = hdac_nhlt_has_dmic((const uint8_t *)hdr, hdr->Length);
++	AcpiPutTable(hdr);
++	return (dmic);
++}
++#endif /* DEV_ACPI */
++
++/*
++ * Should hdac decline this controller? If so, *why says what decided it,
++ * for the log line.
++ */
++static bool
++hdac_dsp_yield(device_t dev, uint32_t model, char *why, size_t whylen)
++{
++#ifdef DEV_ACPI
++	ACPI_HANDLE hdas;
++	uint32_t links;
++	bool dmic;
++#endif
++	uint8_t subclass, progif;
++	int i;
++
++	if (hdac_dsp_driver != HDAC_DSP_DRIVER_AUTO &&
++	    hdac_dsp_driver != HDAC_DSP_DRIVER_SOF)
++		return (false);
++	for (i = 0; i < nitems(hdac_dsp_devices); i++)
++		if (hdac_dsp_devices[i] == model)
++			break;
++	if (i == nitems(hdac_dsp_devices))
++		return (false);
++	if (hdac_dsp_driver == HDAC_DSP_DRIVER_SOF) {
++		snprintf(why, whylen, "hw.snd.hdac.dsp_driver=3");
++		return (true);
++	}
++
++	/* Auto. Is the DSP enabled at all? */
++	subclass = pci_get_subclass(dev);
++	progif = pci_get_progif(dev);
++	if (pci_get_class(dev) != PCIC_MULTIMEDIA ||
++	    !(subclass == PCIS_MULTIMEDIA_AUDIO ||
++	    (subclass == PCIS_MULTIMEDIA_HDA && progif == 0x80))) {
++		if (bootverbose)
++			device_printf(dev, "DSP disabled by the BIOS "
++			    "(class 0x%02x%02x%02x), keeping hdac\n",
++			    pci_get_class(dev), subclass, progif);
++		return (false);
++	}
++#ifdef DEV_ACPI
++	hdas = acpi_get_handle(dev);
++	if (hdas == NULL)
++		return (false);
++	links = hdac_sdw_link_mask(hdas);
++	dmic = hdac_acpi_nhlt_has_dmic();
++	if (bootverbose)
++		device_printf(dev, "DSP enabled, SoundWire link mask 0x%x, "
++		    "NHLT DMIC %s\n", links, dmic ? "yes" : "no");
++	if (links != 0) {
++		snprintf(why, whylen, "SoundWire links 0x%x", links);
++		return (true);
++	}
++	if (dmic) {
++		snprintf(why, whylen, "DMIC in NHLT");
++		return (true);
++	}
++#endif
++	return (false);
++}
++
++/*
++ * Log a decline once per device: pci(4) re-probes driverless devices each
++ * time a PCI driver is loaded.
++ */
++static bool
++hdac_dsp_first_yield(device_t dev)
++{
++	static device_t seen[4];
++	int i;
++
++	for (i = 0; i < nitems(seen); i++) {
++		if (seen[i] == dev)
++			return (false);
++		if (seen[i] == NULL) {
++			seen[i] = dev;
++			return (true);
++		}
++	}
++	return (bootverbose != 0);
++}
++
+ /****************************************************************************
+  * int hdac_probe(device_t)
+  *
+@@ -1085,7 +1411,7 @@ hdac_probe(device_t dev)
+ 	int i, result;
+ 	uint32_t model;
+ 	uint16_t class, subclass;
+-	char desc[64];
++	char desc[64], why[48];
+ 
+ 	model = (uint32_t)pci_get_device(dev) << 16;
+ 	model |= (uint32_t)pci_get_vendor(dev) & 0x0000ffff;
+@@ -1114,6 +1440,14 @@ hdac_probe(device_t dev)
+ 		snprintf(desc, sizeof(desc), "Generic (0x%08x)", model);
+ 		result = BUS_PROBE_GENERIC;
+ 	}
++	if (result != ENXIO && hdac_dsp_yield(dev, model, why, sizeof(why))) {
++		if (hdac_dsp_first_yield(dev))
++			device_printf(dev, "DSP/SoundWire machine (%s), leaving "
++			    "%04x:%04x to the SOF driver "
++			    "(hw.snd.hdac.dsp_driver=1 to keep hdac)\n", why,
++			    pci_get_vendor(dev), pci_get_device(dev));
++		return (ENXIO);
++	}
+ 	if (result != ENXIO)
+ 		device_set_descf(dev, "%s HDA Controller", desc);
+ 
+diff --git a/sys/modules/sound/driver/hda/Makefile b/sys/modules/sound/driver/hda/Makefile
+index 1e137dc56..13dffff3a 100644
+--- a/sys/modules/sound/driver/hda/Makefile
++++ b/sys/modules/sound/driver/hda/Makefile
+@@ -2,6 +2,7 @@
+ 
+ KMOD=	snd_hda
+ SRCS=	device_if.h bus_if.h pci_if.h channel_if.h mixer_if.h hdac_if.h
++SRCS+=	acpi_if.h opt_acpi.h
+ SRCS+=	hdaa.c hdaa.h hdaa_patches.c hdacc.c hdac.c hdac_if.c
+ SRCS+=	hdac_private.h hdac_reg.h hda_reg.h hdac.h
+ 
+-- 
+2.50.1
+
