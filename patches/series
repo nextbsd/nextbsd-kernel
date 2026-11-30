@@ -104,6 +104,7 @@
 0111-NextBSD-virtio-pci-hands-a-running-device-to-the-next-driver.patch
 0112-NextBSD-virtio_gpu-hands-the-running-device-to-VirtIOGraphics.patch
 0113-NextBSD-an-ostype-jail-parameter-so-FreeBSD-jails-sa.patch
+0114-NextBSD-hdac-leaves-DSP-SoundWire-controllers-to-the-SOF-driver.patch
 0115-brcmstb_gpio-drive-the-BCM2712-GIO-GPIO-blocks.patch
 0116-bcm2712_pinctrl-mux-the-BCM2712-GPIO-pins.patch
 0117-mmccam-SDIO-cards-run-4-bit-at-25-MHz.patch
