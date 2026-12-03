@@ -794,13 +794,14 @@ jobs:
       # NOT rebuild the kexts (nextbsd-kernel#324): they stay stale until the
       # chain runs, and the KERNEL-BUILD-ID check (#326) makes packaging and
       # images refuse the mismatched pair.
-      # Both kext repos build against this kernel: the FreeBSD kexts and the
-      # graphics kexts (nextbsd/nextbsd#554). NVIDIA is run by hand after
-      # graphics publishes. Each dispatch must succeed.
+      # The kext repos that build against this kernel: the FreeBSD kexts, the
+      # graphics kexts (nextbsd/nextbsd#554) and the audio kexts (E39,
+      # nextbsd/nextbsd#643). NVIDIA is run by hand after graphics publishes.
+      # Each dispatch must succeed.
       - name: Trigger kext builds
         if: github.event_name == 'repository_dispatch'
         run: |
-          for repo in nextbsd-kernel-extensions nextbsd-kernel-extensions-graphics; do
+          for repo in nextbsd-kernel-extensions nextbsd-kernel-extensions-graphics nextbsd-kernel-extensions-audio; do
             gh api "repos/nextbsd/$repo/dispatches" \
               -f event_type=kernel-updated \
               -f "client_payload[fbsd_sha]=${{ github.event.client_payload.fbsd_sha }}" \
