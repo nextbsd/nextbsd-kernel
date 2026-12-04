@@ -1,0 +1,127 @@
+From 680a9222163ae613f87802539632d6d45a08e2ba Mon Sep 17 00:00:00 2001
+From: Joseph Maloney <pkgdemonteam@gmail.com>
+Date: Fri, 4 Dec 2026 15:53:24 -0600
+Subject: [PATCH] procdesc_close: kick the autoreap sweep for a process
+ orphaned mid-exit
+
+nextbsd-kernel#451. Deleting a jail failed with "dataset is busy": the
+jail stayed dying because its syslogd (the Casper helper syslogd
+pdfork()s) was left a zombie of init that nothing reaped. Reproduced on a
+UTM VM by stopping and starting a jail in a loop: about 1 stop in 50.
+
+The race: jail removal kills syslogd and its helper together. The helper's
+exit1() makes its autoreap decision under proctree_lock while its
+descriptor is still open and its parent is still syslogd, so it takes
+neither branch (no autoreap, no signal). Before it reaches PRS_ZOMBIE,
+syslogd's exit closes the descriptor; procdesc_close() finds a process that
+is not a zombie yet, flags it P2_ORPHAN_AUTOREAP and reparents it onto
+init (#179/patch 0037). The helper then becomes a flagged zombie of init,
+but its own exit1() already decided not to enqueue the sweep, and nothing
+else will.
+
+Fix: when procdesc_close() reparents a process onto init that is already
+exiting (P2_WEXIT), kick the sweep once all its locks are dropped. The
+sweep already re-arms while a flagged process is mid-exit and reaps it
+once it is a zombie (patch 0036). A process not yet exiting needs nothing:
+its own exit1() will see the flag and init, and enqueue the sweep as usual.
+
+nextbsd_autoreap_kick() is the one new export, so sys_procdesc.c can reach
+the task that lives in kern_exit.c.
+
+Refs nextbsd-kernel#173, #174, #177, #179, #180.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/kern/kern_exit.c    | 14 ++++++++++++++
+ sys/kern/sys_procdesc.c | 23 +++++++++++++++++++++++
+ sys/sys/proc.h          |  1 +
+ 3 files changed, 38 insertions(+)
+
+diff --git a/sys/kern/kern_exit.c b/sys/kern/kern_exit.c
+index c803e58..c4382b1 100644
+--- a/sys/kern/kern_exit.c
++++ b/sys/kern/kern_exit.c
+@@ -314,6 +314,20 @@ nextbsd_autoreap(void *arg __unused, int pending __unused)
+ 	}
+ }
+ 
++/*
++ * nextbsd-kernel#451: schedule a sweep from outside exit1(). For a site that
++ * reparents a process onto init while it may already be past its own exit1()
++ * decision (procdesc_close() racing that process's exit), so nothing else would
++ * ever schedule one for it. Takes a sleepable mutex: call with no spin lock or
++ * proc lock held.
++ */
++void
++nextbsd_autoreap_kick(void)
++{
++
++	taskqueue_enqueue_timeout(taskqueue_thread, &nextbsd_autoreap_task, 1);
++}
++
+ static void
+ nextbsd_autoreap_init(void *arg __unused)
+ {
+diff --git a/sys/kern/sys_procdesc.c b/sys/kern/sys_procdesc.c
+index 2687fd3..c4381f7 100644
+--- a/sys/kern/sys_procdesc.c
++++ b/sys/kern/sys_procdesc.c
+@@ -374,6 +374,8 @@ procdesc_close(struct file *fp, struct thread *td)
+ 		 */
+ 		sx_xunlock(&proctree_lock);
+ 	} else {
++		bool kick = false;
++
+ 		PROC_LOCK(p);
+ 		AUDIT_ARG_PROCESS(p);
+ 		if (p->p_state == PRS_ZOMBIE) {
+@@ -430,6 +432,24 @@ procdesc_close(struct file *fp, struct thread *td)
+ 				 */
+ 				p->p_flag2 |= P2_ORPHAN_AUTOREAP;
+ 				proc_reparent(p, p->p_reaper, true);
++				/*
++				 * nextbsd-kernel#451: and if it is already
++				 * exiting, its own exit1() may have decided
++				 * "no autoreap" before we got proctree_lock:
++				 * its descriptor was still open then and its
++				 * parent was not init. It then turns into a
++				 * flagged zombie of init that nothing sweeps.
++				 * Measured: a jail's syslogd and its Casper
++				 * helper killed together by jail removal left
++				 * the helper behind about 1 stop in 50, and
++				 * the dying jail kept its dataset busy. Kick
++				 * the sweep; it re-arms while a flagged
++				 * process is still mid-exit (P2_WEXIT) and
++				 * reaps it once it is a zombie.
++				 */
++				if (p->p_reaper == initproc &&
++				    (p->p_flag2 & P2_WEXIT) != 0)
++					kick = true;
+ 			} else {
+ 				proc_clear_orphan(p);
+ 				p->p_oppid = p->p_reaper->p_pid;
+@@ -440,6 +460,9 @@ procdesc_close(struct file *fp, struct thread *td)
+ 			PROC_UNLOCK(p);
+ 			sx_xunlock(&proctree_lock);
+ 		}
++		/* No locks held now: taskqueue_enqueue takes a mutex. */
++		if (kick)
++			nextbsd_autoreap_kick();
+ 	}
+ 
+ 	/*
+diff --git a/sys/sys/proc.h b/sys/sys/proc.h
+index eb10e3a..8bc35a5 100644
+--- a/sys/sys/proc.h
++++ b/sys/sys/proc.h
+@@ -1209,6 +1209,7 @@ void	proc_linkup0(struct proc *p, struct thread *td);
+ void	proc_linkup(struct proc *p, struct thread *td);
+ struct proc *proc_realparent(struct proc *child);
+ void	proc_reap(struct thread *td, struct proc *p, int *status, int options);
++void	nextbsd_autoreap_kick(void);
+ void	proc_reparent(struct proc *child, struct proc *newparent, bool set_oppid);
+ void	proc_set_p2_wexit(struct proc *p);
+ void	proc_set_traced(struct proc *p, bool stop);
+-- 
+2.54.0 (Apple Git-157)
+
