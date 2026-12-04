@@ -111,3 +111,4 @@
 0118-sdio-sdhci_fdt-hosts-sdiob-sdiob-describes-functions.patch
 0119-bcm2712_uart-attach-the-Bluetooth-UART-and-power-the.patch
 0120-procdesc-kick-autoreap-for-orphan-mid-exit.patch
+0121-exit1-autoreap-children-of-sigchld-ignoring-parents.patch
