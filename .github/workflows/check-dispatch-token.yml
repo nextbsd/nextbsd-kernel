@@ -1,0 +1,30 @@
+# Check that DISPATCH_TOKEN can dispatch to every kext repo the kernel chain
+# triggers (nextbsd/nextbsd#792), without starting a build: it sends a
+# `dispatch-token-check` event, which no workflow in those repos listens to
+# (they take `kernel-updated` only). Run it by hand after changing the token.
+name: Check dispatch token
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch a no-op event to each kext repo
+        env:
+          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+        run: |
+          failed=
+          # The same list as build.yml's "Trigger kext builds" step.
+          for repo in nextbsd-kernel-extensions nextbsd-kernel-extensions-graphics nextbsd-kernel-extensions-audio; do
+            if gh api "repos/nextbsd/$repo/dispatches" -f event_type=dispatch-token-check >/dev/null; then
+              echo "ok: DISPATCH_TOKEN can dispatch to $repo"
+            else
+              echo "::error::DISPATCH_TOKEN can't dispatch to $repo: give the token access to it (Contents: read and write)"
+              failed=1
+            fi
+          done
+          [ -z "$failed" ]
