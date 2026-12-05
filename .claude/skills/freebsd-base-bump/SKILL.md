@@ -39,7 +39,7 @@ compile some files twice (nvpair.c is kernel `0106` = world `0002`).
 | nextbsd-freebsd-compat (world) | `FREEBSD_BRANCH` and the `__FreeBSD_version` step in `.github/workflows/build.yml`; `patches/series` |
 | nextbsd-kernel-extensions, -graphics, -nvidia | rebuild against the new kernel SDK; graphics: `DRM_KMOD_REF` (the drm-kmod branch matching the base) and `graphics/drm-kmod-patches/`. Note: graphics' `FREEBSD_BRANCH` still reads `releng/15.0`; check what it is used for before trusting it |
 | nextbsd-contrib | `build-contrib.sh`: the `case "$SYS_MAJOR"` map from NextBSD major to the triple's FreeBSD release (`27) OSMAJOR=15; OSMINOR=1`). An unmapped major fails on purpose |
-| nextbsd-pkg | the `NextBSD:<major>:<arch>` ABI it stamps (only if the NextBSD major changes; see below) |
+| nextbsd-pkg | the `NextBSD:<major>:<arch>` ABI it stamps (only if the NextBSD major changes; see below). Nothing to change for `SystemVersion.plist`'s `FreeBSDRelease` (`sw_vers -freebsdRelease`, nextbsd/nextbsd#793): `scripts/build.sh` reads it from the compat world's `bin/freebsd-version`, so it follows the world's `FREEBSD_BRANCH` in the same build, and `install-test.sh` fails if they differ. Check that the new packages say the new release; Server's jails take it as their target base |
 
 ## Versioning decision first
 
