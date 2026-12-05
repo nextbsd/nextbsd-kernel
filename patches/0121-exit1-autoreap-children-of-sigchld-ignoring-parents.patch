@@ -1,0 +1,45 @@
+From 59d81305db55a76784e690224307a832593e1e5b Mon Sep 17 00:00:00 2001
+From: pkgdemon <pkgdemonteam@gmail.com>
+Date: Fri, 4 Dec 2026 17:43:04 -0600
+Subject: [PATCH] exit1: flag a child handed to init because its parent ignores
+ SIGCHLD
+
+nextbsd-kernel#451: syslogd ignores SIGCHLD, so a helper that exited
+before it on jail stop went through the PS_NOCLDWAIT/PS_CLDSIGIGN
+reparent without P2_ORPHAN_AUTOREAP and stayed a zombie of PID 1,
+keeping the jail dying and its dataset busy.
+---
+ sys/kern/kern_exit.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/sys/kern/kern_exit.c b/sys/kern/kern_exit.c
+index c4382b1..774a542 100644
+--- a/sys/kern/kern_exit.c
++++ b/sys/kern/kern_exit.c
+@@ -798,6 +798,23 @@ exit1(struct thread *td, int rval, int signo)
+ 			mtx_unlock(&p->p_pptr->p_sigacts->ps_mtx);
+ 			pp = p->p_pptr;
+ 			PROC_UNLOCK(pp);
++			/*
++			 * nextbsd-kernel#451: the third orphan-onto-the-reaper
++			 * site. A parent that ignores SIGCHLD has asked for no
++			 * zombies; stock FreeBSD hands the child to init to
++			 * wait(2) for it, but init does not wait on NextBSD.
++			 * Flag it like the other two sites so the autoreap
++			 * branch below catches it. PID 1's own jobs never get
++			 * here: launchd does not ignore SIGCHLD, and if pp is
++			 * already init the reparent is a no-op we skip.
++			 *
++			 * Measured: syslogd ignores SIGCHLD, so a helper that
++			 * exited before it on jail stop was left a zombie of
++			 * PID 1, which kept the jail dying and its dataset
++			 * busy.
++			 */
++			if (pp != initproc)
++				p->p_flag2 |= P2_ORPHAN_AUTOREAP;
+ 			proc_reparent(p, p->p_reaper, true);
+ 			p->p_sigparent = SIGCHLD;
+ 			PROC_LOCK(p->p_pptr);
+-- 
+2.54.0 (Apple Git-157)
+
