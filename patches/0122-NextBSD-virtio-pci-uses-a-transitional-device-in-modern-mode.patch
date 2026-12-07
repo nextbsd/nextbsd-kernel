@@ -1,0 +1,75 @@
+From 5f205dd0e060ba713ed878817616254c6c797163 Mon Sep 17 00:00:00 2001
+From: Joseph Maloney <pkgdemonteam@gmail.com>
+Date: Sun, 6 Dec 2026 23:42:35 -0600
+Subject: [PATCH] NextBSD: virtio-pci uses a transitional device in modern mode
+ when its legacy BAR has no address
+
+nextbsd/nextbsd#848. On a VirtualBox arm64 guest the virtio network
+adapter (1af4:1000, transitional) left the guest with no interface but
+lo0. hw.virtio.pci.transitional defaults to 0, so the legacy driver took
+the device; the firmware gives its I/O port BAR 0 no address there, every
+legacy register read came back all-ones (host features 0xffffffff), and
+vtnet0 failed to attach: "virtqueue 0 (vtnet0-rx0) size is not a power
+of 2: 65535".
+
+The modern probe now also takes a transitional device whose BAR 0 is an
+I/O port BAR with no address. Booted with hw.virtio.pci.transitional=1,
+the same guest attaches vtnet0 in modern mode and gets a DHCP lease.
+A transitional device with a usable legacy BAR is still used in legacy
+mode, and the tunable still forces modern mode for all of them.
+
+Carried out-of-tree for NextBSD.
+---
+ sys/dev/virtio/pci/virtio_pci_modern.c | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/sys/dev/virtio/pci/virtio_pci_modern.c b/sys/dev/virtio/pci/virtio_pci_modern.c
+index f0b06b5..bc43266 100644
+--- a/sys/dev/virtio/pci/virtio_pci_modern.c
++++ b/sys/dev/virtio/pci/virtio_pci_modern.c
+@@ -195,7 +195,7 @@ SYSCTL_DECL(_hw_virtio_pci);
+ static int vtpci_modern_transitional = 0;
+ SYSCTL_INT(_hw_virtio_pci, OID_AUTO, transitional, CTLFLAG_RDTUN,
+     &vtpci_modern_transitional, 0,
+-    "If 0, a transitional VirtIO device is used in legacy mode; otherwise, in modern mode.");
++    "If 0, a transitional VirtIO device is used in legacy mode unless its legacy I/O port BAR has no address; otherwise, in modern mode.");
+ 
+ static device_method_t vtpci_modern_methods[] = {
+ 	/* Device interface. */
+@@ -248,6 +248,23 @@ static driver_t vtpci_modern_driver = {
+ 
+ DRIVER_MODULE(virtio_pci_modern, pci, vtpci_modern_driver, 0, 0);
+ 
++/*
++ * A transitional device's legacy interface is the register block behind its
++ * I/O port BAR 0.  Where the firmware gave that BAR no address the legacy
++ * driver still attaches, reads all-ones from every register and fails the
++ * child ("virtqueue 0 size is not a power of 2: 65535"): VirtualBox's
++ * virtio-net on an arm64 guest, which then has no network (nextbsd/nextbsd
++ * #848).  Such a device is only usable through its modern interface.
++ */
++static bool
++vtpci_modern_legacy_bar_unset(device_t dev)
++{
++	uint32_t bar;
++
++	bar = pci_read_config(dev, PCIR_BAR(0), 4);
++	return (PCI_BAR_IO(bar) && (bar & PCIM_BAR_IO_BASE) == 0);
++}
++
+ static int
+ vtpci_modern_probe(device_t dev)
+ {
+@@ -262,7 +279,8 @@ vtpci_modern_probe(device_t dev)
+ 		return (ENXIO);
+ 
+ 	if (pci_get_device(dev) < VIRTIO_PCI_DEVICEID_MODERN_MIN) {
+-		if (!vtpci_modern_transitional)
++		if (!vtpci_modern_transitional &&
++		    !vtpci_modern_legacy_bar_unset(dev))
+ 			return (ENXIO);
+ 		devid = pci_get_subdevice(dev);
+ 	} else
+-- 
+2.54.0 (Apple Git-157)
+
