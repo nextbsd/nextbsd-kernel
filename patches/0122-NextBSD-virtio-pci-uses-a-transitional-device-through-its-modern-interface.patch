@@ -1,0 +1,52 @@
+From cdde54a690ac68a6b6ea5b4f0b9b21879372842b Mon Sep 17 00:00:00 2001
+From: Joseph Maloney <pkgdemonteam@gmail.com>
+Date: Mon, 7 Dec 2026 00:12:37 -0600
+Subject: [PATCH] NextBSD: virtio-pci uses a transitional device through its
+ modern interface
+
+nextbsd/nextbsd#848. hw.virtio.pci.transitional defaults to 0, so a
+transitional VirtIO PCI device (legacy registers behind an I/O port BAR,
+modern ones behind a memory BAR) is driven through the legacy interface.
+On VirtualBox's virtio network adapter (1af4:1000) that does not work:
+
+- arm64 guest (VirtualBox 7.2.22): the I/O port BAR has no address, every
+  legacy register reads all-ones (host features 0xffffffff), and vtnet0
+  fails to attach: "virtqueue 0 (vtnet0-rx0) size is not a power of 2:
+  65535". The guest has no interface but lo0.
+- amd64 guest (VirtualBox 7.2.6): vtnet0 attaches, and the guest hangs
+  with a CPU spinning as soon as the interface is brought up.
+
+With hw.virtio.pci.transitional=1 both work: vtnet0 attaches in modern
+mode and passes traffic. Make that the default, which is also what Linux
+does with a transitional device. The tunable stays; 0 gives the legacy
+interface back.
+
+Carried out-of-tree for NextBSD.
+---
+ sys/dev/virtio/pci/virtio_pci_modern.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/virtio/pci/virtio_pci_modern.c b/sys/dev/virtio/pci/virtio_pci_modern.c
+index f0b06b5..c75bafd 100644
+--- a/sys/dev/virtio/pci/virtio_pci_modern.c
++++ b/sys/dev/virtio/pci/virtio_pci_modern.c
+@@ -192,7 +192,15 @@ static void	vtpci_modern_write_device_8(struct vtpci_modern_softc *,
+ /* Tunables. */
+ SYSCTL_DECL(_hw_virtio_pci);
+ 
+-static int vtpci_modern_transitional = 0;
++/*
++ * NextBSD: a transitional device is used through its modern interface, as
++ * Linux does.  The legacy interface does not work on VirtualBox's
++ * virtio-net (nextbsd/nextbsd#848): on an arm64 guest its I/O port BAR has
++ * no address, every register reads all-ones and vtnet fails to attach; on an
++ * amd64 guest vtnet attaches and the guest hangs when the interface is
++ * brought up.  Set the tunable to 0 for the legacy interface.
++ */
++static int vtpci_modern_transitional = 1;
+ SYSCTL_INT(_hw_virtio_pci, OID_AUTO, transitional, CTLFLAG_RDTUN,
+     &vtpci_modern_transitional, 0,
+     "If 0, a transitional VirtIO device is used in legacy mode; otherwise, in modern mode.");
+-- 
+2.54.0 (Apple Git-157)
+
