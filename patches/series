@@ -113,3 +113,4 @@
 0120-procdesc-kick-autoreap-for-orphan-mid-exit.patch
 0121-exit1-autoreap-children-of-sigchld-ignoring-parents.patch
 0122-NextBSD-virtio-pci-uses-a-transitional-device-through-its-modern-interface.patch
+0123-NextBSD-the-screen-a-display-server-gives-back-is-black.patch
