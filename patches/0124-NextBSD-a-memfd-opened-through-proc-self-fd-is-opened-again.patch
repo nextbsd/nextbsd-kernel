@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <pkgdemonteam@gmail.com>
+Date: Fri, 11 Dec 2026 09:00:00 -0600
+Subject: [PATCH] NextBSD: a memfd opened through /proc/self/fd is opened
+ again, for Linux programs
+
+nextbsd/nextbsd#902. fdescfs(4) has open(2) duplicate the descriptor, which
+keeps its access mode. Linux opens the file again with the mode asked for.
+Chromium makes its read-only shared memory descriptors that way, checks
+them with fcntl(F_GETFL), and kills itself when one is writable.
+
+For a Linux program and a shared memory descriptor, open it again. It never
+allows more than the descriptor it was opened from, as before.
+---
+diff --git a/sys/kern/uipc_shm.c b/sys/kern/uipc_shm.c
+index fa80eab..44244a7 100644
+--- a/sys/kern/uipc_shm.c
++++ b/sys/kern/uipc_shm.c
+@@ -78,6 +78,7 @@
+ #include <sys/stat.h>
+ #include <sys/syscallsubr.h>
+ #include <sys/sysctl.h>
++#include <sys/sysent.h>
+ #include <sys/sysproto.h>
+ #include <sys/systm.h>
+ #include <sys/sx.h>
+@@ -1011,6 +1012,40 @@ shm_drop(struct shmfd *shmfd)
+ 	}
+ }
+ 
++/*
++ * A Linux program opened /proc/self/fd/N (our /dev/fd/N) and N is a memfd.
++ * fdescfs(4) would have open(2) duplicate N, which keeps N's access mode, but
++ * Linux opens the file again, with the mode asked for.  Programs make a
++ * read-only descriptor of a memfd that way: Chromium does, and kills itself
++ * when the descriptor it gets is writable.
++ *
++ * Make fp such a descriptor.  It never allows more than N does, as with a
++ * duplicate.  Any error means the caller is to duplicate N.
++ */
++int
++shm_linux_reopen(struct thread *td, int fd, int flags, struct file *fp)
++{
++	struct filecaps fcaps;
++	struct file *ofp;
++	int error;
++
++	if (SV_CURPROC_ABI() != SV_ABI_LINUX || fd < 0 ||
++	    (flags & (O_PATH | FEXEC)) != 0)
++		return (EOPNOTSUPP);
++	error = fget_cap(td, fd, &cap_no_rights, NULL, &ofp, &fcaps);
++	if (error != 0)
++		return (error);
++	if (ofp->f_type != DTYPE_SHM || !filecaps_full(&fcaps) ||
++	    (flags & (FREAD | FWRITE) & ~ofp->f_flag) != 0)
++		error = EOPNOTSUPP;
++	else
++		finit(fp, flags & FMASK, DTYPE_SHM, shm_hold(ofp->f_data),
++		    &shm_ops);
++	filecaps_free(&fcaps);
++	fdrop(ofp, td);
++	return (error);
++}
++
+ /*
+  * Determine if the credentials have sufficient permissions for a
+  * specified combination of FREAD and FWRITE.
+diff --git a/sys/kern/vfs_syscalls.c b/sys/kern/vfs_syscalls.c
+index 8306508..44b0bd6 100644
+--- a/sys/kern/vfs_syscalls.c
++++ b/sys/kern/vfs_syscalls.c
+@@ -60,6 +60,7 @@
+ #include <sys/limits.h>
+ #include <sys/linker.h>
+ #include <sys/malloc.h>
++#include <sys/mman.h>
+ #include <sys/mount.h>
+ #include <sys/mutex.h>
+ #include <sys/namei.h>
+@@ -1287,6 +1288,11 @@ openatfp(struct thread *td, int dirfd, const char *path,
+ 		    (error == ENODEV || error == ENXIO) &&
+ 		    td->td_dupfd >= 0) {
+ 			MPASS(fpp == NULL);
++			if (error == ENODEV && shm_linux_reopen(td,
++			    td->td_dupfd, flags, fp) == 0) {
++				error = 0;
++				goto success;
++			}
+ 			error = dupfdopen(td, fdp, td->td_dupfd, flags, error,
+ 			    &indx);
+ 			if (error == 0)
+diff --git a/sys/sys/mman.h b/sys/sys/mman.h
+index e15cc43..7295d21 100644
+--- a/sys/sys/mman.h
++++ b/sys/sys/mman.h
+@@ -301,6 +301,7 @@ struct shmfd {
+ 
+ #ifdef _KERNEL
+ struct prison;
++struct thread;
+ 
+ int	shm_map(struct file *fp, size_t size, off_t offset, void **memp);
+ int	shm_unmap(struct file *fp, void *mem, size_t size);
+@@ -309,6 +310,8 @@ int	shm_access(struct shmfd *shmfd, struct ucred *ucred, int flags);
+ struct shmfd *shm_alloc(struct ucred *ucred, mode_t mode, bool largepage);
+ struct shmfd *shm_hold(struct shmfd *shmfd);
+ void	shm_drop(struct shmfd *shmfd);
++int	shm_linux_reopen(struct thread *td, int fd, int flags,
++	    struct file *fp);
+ int	shm_dotruncate(struct shmfd *shmfd, off_t length);
+ bool	shm_largepage(struct shmfd *shmfd);
+ void	shm_remove_prison(struct prison *pr);
+-- 
+2.49.0
