@@ -1,0 +1,437 @@
+From bdce09448f8d3bf08e80b1ef076a80e4b6aaf1dd Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:07:02 +0000
+Subject: [PATCH 126/126] NextBSD: bcm2712_sdhci: UHS-I on the Pi 5 SD slot
+
+The BCM2712 SD slot has the vqmmc-supply GPIO regulator (sd_io_1v8_reg)
+needed for 1.8 V signaling, but bcm2712_sdhci had no switch_vccq, so
+cards ran at 3.3 V high speed (nextbsd/nextbsd#921).
+
+Take vqmmc-supply from the device tree, and offer the UHS modes the
+node lists (sd-uhs-sdr50, sd-uhs-ddr50, sd-uhs-sdr104), but only when
+the regulator can produce both 3.3 V and 1.8 V. The capabilities
+register claims SDR50, SDR104 and DDR50 on every slot whatever the
+wiring, so those bits are masked otherwise, as Linux does. The SDIO
+Wi-Fi slot (no vqmmc-supply) and a CM5's eMMC (vqmmc fixed at 1.8 V)
+are unchanged.
+
+When SDR50 or SDR104 is allowed, clear the wrapper's 50 MHz mode and
+set its strap override (SDIO_CFG_MAX_50MHZ_MODE), which tuning needs.
+
+The voltage switch follows the SD Host Controller sequence: clock off,
+regulator to 1.8 V, 1.8V Signaling Enable, 5 ms, clock on, then check
+that the card drives DAT[3:0] high. A return to 3.3 V that comes with
+power-off also power cycles vmmc, because only that brings a UHS card
+back to 3.3 V. A shutdown method does the same, so that the boot
+firmware finds the card at 3.3 V after a warm reboot.
+
+When there is no UHS-I, the reason is printed: no vqmmc-supply regulator,
+a regulator that cannot do both voltages, or no-1-8-v. A failed switch
+says whether 1.8V Signaling Enable did not stick or the card kept
+DAT[3:0] low.
+---
+ sys/arm/broadcom/bcm2835/bcm2712_sdhci.c | 327 ++++++++++++++++++++++-
+ 1 file changed, 320 insertions(+), 7 deletions(-)
+
+diff --git a/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c b/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
+index 5e073488a..66ebae712 100644
+--- a/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
++++ b/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
+@@ -7,18 +7,24 @@
+  * ("host") is the SDHCI register file and reg[1] ("cfg") is the wrapper,
+  * which decides where the controller's card-detect input comes from. Only
+  * that one wrapper register needs touching; sdhci_fdt does everything else.
+- * This subclass adds the three things sdhci_fdt can't know:
++ * This subclass adds what sdhci_fdt can't know:
+  *
+  *  - card detect: route the controller's native CD input to the slot's pin,
+  *    or force "present" for a non-removable slot (the SDIO Wi-Fi);
+  *  - the card's supply (vmmc-supply), enabled and held so regulator_shutdown()
+  *    can't switch it off under a mounted card;
+  *  - the real base clock, taken from the node's clock rather than from the
+- *    capabilities register.
++ *    capabilities register;
++ *  - UHS-I: 1.8 V signaling through the vqmmc-supply regulator (a GPIO
++ *    regulator on the Pi 5), the UHS modes the device tree allows, and the
++ *    wrapper setting that tuning needs.
+  *
+- * There is no 1.8 V signalling: sdhci_fdt has no switch_vccq method, so
+- * sdhci(4) never offers UHS and the card runs at 3.3 V high speed (50 MHz).
+- * UHS needs the vqmmc-supply GPIO regulator and tuning, which are not here.
++ * The capabilities register claims SDR50, SDR104 and DDR50 on every slot,
++ * but whether a board can use them depends on its wiring, so, as Linux
++ * does, a mode is offered only if the node lists it (sd-uhs-sdr50, ...) and
++ * the vqmmc regulator can produce both 3.3 V and 1.8 V.  That leaves the
++ * SDIO Wi-Fi slot (no vqmmc-supply) and a CM5's eMMC (vqmmc fixed at 1.8 V)
++ * as they were.
+  *
+  * The wrapper's register layout is the one U-Boot's bcmstb_sdhci.c and
+  * Linux's sdhci-brcmstb.c program.
+@@ -62,11 +68,29 @@
+ #define	SDIO_CFG_SD_PIN_SEL		0x44
+ #define	 SDIO_CFG_SD_PIN_SEL_MASK	0x3
+ #define	 SDIO_CFG_SD_PIN_SEL_CARD	(1U << 1)
++#define	SDIO_CFG_MAX_50MHZ_MODE		0x1ac
++#define	 SDIO_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE	(1U << 31)
++#define	 SDIO_CFG_MAX_50MHZ_MODE_ENABLE	(1U << 0)
++
++#define	BCM2712_SDHCI_UHS_CAPS2	\
++    (SDHCI_CAN_SDR50 | SDHCI_CAN_SDR104 | SDHCI_CAN_DDR50)
++
++/*
++ * A power cycle is the only way to return a UHS-I card to 3.3 V signaling.
++ * The supply has to fall to near 0 V first; with the card's and the board's
++ * capacitance on the rail that takes a while, so allow generously.
++ */
++#define	BCM2712_SDHCI_POWER_OFF_MS	20
++#define	BCM2712_SDHCI_POWER_UP_MS	10
+ 
+ struct bcm2712_sdhci_softc {
+ 	struct sdhci_fdt_softc	fdt;	/* must be first: sdhci_fdt's softc */
+ 	u_int			base_mhz;
+ 	regulator_t		vmmc;
++	regulator_t		vqmmc;
++	bool			vqmmc_180;	/* vqmmc can do 1.8 V */
++	bool			vqmmc_330;	/* vqmmc can do 3.3 V */
++	uint32_t		uhs_caps2;	/* UHS modes we let through */
+ };
+ 
+ static struct ofw_compat_data compat_data[] = {
+@@ -90,8 +114,9 @@ bcm2712_sdhci_probe(device_t dev)
+ }
+ 
+ static void
+-bcm2712_sdhci_route_cd(device_t dev, phandle_t node)
++bcm2712_sdhci_cfg_init(device_t dev, phandle_t node)
+ {
++	struct bcm2712_sdhci_softc *sc = device_get_softc(dev);
+ 	struct resource *cfg;
+ 	uint32_t reg;
+ 	int rid;
+@@ -116,9 +141,74 @@ bcm2712_sdhci_route_cd(device_t dev, phandle_t node)
+ 		reg |= SDIO_CFG_SD_PIN_SEL_CARD;
+ 		bus_write_4(cfg, SDIO_CFG_SD_PIN_SEL, reg);
+ 	}
++	/*
++	 * The wrapper limits the controller to 50 MHz timings unless told
++	 * otherwise; overriding that strap selects the delay-line PHY, whose
++	 * sampling point tuning moves.  Without it SDR50 and SDR104 cannot be
++	 * tuned (Linux's sdhci-brcmstb does the same for the BCM2712).
++	 */
++	if (sc->uhs_caps2 & (SDHCI_CAN_SDR50 | SDHCI_CAN_SDR104)) {
++		reg = bus_read_4(cfg, SDIO_CFG_MAX_50MHZ_MODE);
++		reg &= ~SDIO_CFG_MAX_50MHZ_MODE_ENABLE;
++		reg |= SDIO_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE;
++		bus_write_4(cfg, SDIO_CFG_MAX_50MHZ_MODE, reg);
++	}
+ 	bus_release_resource(dev, SYS_RES_MEMORY, rid, cfg);
+ }
+ 
++/*
++ * Decide which UHS-I modes this slot may offer, from what the node lists and
++ * what its vqmmc regulator can do.
++ */
++static void
++bcm2712_sdhci_uhs_init(device_t dev, phandle_t node)
++{
++	struct bcm2712_sdhci_softc *sc = device_get_softc(dev);
++	int err;
++
++	sc->uhs_caps2 = 0;
++	if (regulator_get_by_ofw_property(dev, node, "vqmmc-supply",
++	    &sc->vqmmc) != 0) {
++		sc->vqmmc = NULL;
++		/* The Wi-Fi slot has none; only a broken lookup is news. */
++		if (OF_hasprop(node, "vqmmc-supply")) {
++			device_printf(dev, "no UHS-I: cannot get vqmmc-supply\n");
++		}
++		return;
++	}
++	err = regulator_enable(sc->vqmmc);
++	if (err != 0) {
++		device_printf(dev, "cannot enable vqmmc-supply: %d\n", err);
++	}
++	sc->vqmmc_180 = regulator_check_voltage(sc->vqmmc, 1800000) == 0;
++	sc->vqmmc_330 = regulator_check_voltage(sc->vqmmc, 3300000) == 0;
++
++	/* A UHS-I card starts at 3.3 V and moves to 1.8 V: it needs both. */
++	if (!sc->vqmmc_180 || !sc->vqmmc_330 || OF_hasprop(node, "no-1-8-v")) {
++		/* Otherwise a UHS-I slot quietly stays at 3.3 V. */
++		device_printf(dev, "no UHS-I: vqmmc-supply 1.8 V %s, "
++		    "3.3 V %s%s\n", sc->vqmmc_180 ? "ok" : "unavailable",
++		    sc->vqmmc_330 ? "ok" : "unavailable",
++		    OF_hasprop(node, "no-1-8-v") ? ", no-1-8-v set" : "");
++		return;
++	}
++	if (OF_hasprop(node, "sd-uhs-sdr50")) {
++		sc->uhs_caps2 |= SDHCI_CAN_SDR50;
++	}
++	if (OF_hasprop(node, "sd-uhs-sdr104")) {
++		sc->uhs_caps2 |= SDHCI_CAN_SDR104;
++	}
++	if (OF_hasprop(node, "sd-uhs-ddr50")) {
++		sc->uhs_caps2 |= SDHCI_CAN_DDR50;
++	}
++	if (sc->uhs_caps2 != 0 && bootverbose) {
++		device_printf(dev, "UHS-I:%s%s%s\n",
++		    (sc->uhs_caps2 & SDHCI_CAN_SDR104) ? " SDR104" : "",
++		    (sc->uhs_caps2 & SDHCI_CAN_SDR50) ? " SDR50" : "",
++		    (sc->uhs_caps2 & SDHCI_CAN_DDR50) ? " DDR50" : "");
++	}
++}
++
+ static int
+ bcm2712_sdhci_attach(device_t dev)
+ {
+@@ -155,7 +245,8 @@ bcm2712_sdhci_attach(device_t dev)
+ 	if (OF_hasprop(node, "pinctrl-0"))
+ 		(void)fdt_pinctrl_configure_by_name(dev, "default");
+ 
+-	bcm2712_sdhci_route_cd(dev, node);
++	bcm2712_sdhci_uhs_init(dev, node);
++	bcm2712_sdhci_cfg_init(dev, node);
+ 
+ 	return (sdhci_fdt_attach(dev));
+ }
+@@ -177,16 +268,238 @@ bcm2712_sdhci_read_4(device_t dev, struct sdhci_slot *slot, bus_size_t off)
+ 		val |= (sc->base_mhz << SDHCI_CLOCK_BASE_SHIFT) &
+ 		    SDHCI_CLOCK_V3_BASE_MASK;
+ 	}
++	if (off == SDHCI_CAPABILITIES2) {
++		val &= ~BCM2712_SDHCI_UHS_CAPS2 | sc->uhs_caps2;
++	}
+ 	return (val);
+ }
+ 
++/*
++ * Switch the card's supply off and on again.  The only thing that returns a
++ * card from 1.8 V signaling to 3.3 V: CMD0 does not, and the card may still
++ * be at 1.8 V from before a warm reboot or from the card that was in the
++ * slot before.
++ */
++static void
++bcm2712_sdhci_power_cycle(device_t dev)
++{
++	struct bcm2712_sdhci_softc *sc = device_get_softc(dev);
++	int err;
++
++	if (sc->vmmc == NULL) {
++		return;
++	}
++	err = regulator_disable(sc->vmmc);
++	if (err != 0) {
++		device_printf(dev, "cannot switch vmmc-supply off: %d\n", err);
++		return;
++	}
++	pause("sdpwroff", MAX(1, howmany(BCM2712_SDHCI_POWER_OFF_MS * hz,
++	    1000)));
++	err = regulator_enable(sc->vmmc);
++	if (err != 0) {
++		device_printf(dev, "cannot switch vmmc-supply on: %d\n", err);
++		return;
++	}
++	pause("sdpwron", MAX(1, howmany(BCM2712_SDHCI_POWER_UP_MS * hz,
++	    1000)));
++}
++
++/*
++ * The signal voltage switch of the SD Host Controller Simplified
++ * Specification (3.6.1), with the vqmmc regulator doing the switching: the
++ * controller's own 1.8 V Signaling Enable only changes its timing, not the
++ * pads, on this SoC.
++ */
++static int
++bcm2712_sdhci_slot_switch_vccq(device_t dev, struct sdhci_slot *slot)
++{
++	struct bcm2712_sdhci_softc *sc = device_get_softc(dev);
++	struct resource *mem;
++	uint32_t state;
++	uint16_t clk, hostctrl2;
++	int err, uvolt;
++
++	mem = sc->fdt.mem_res[slot->num];
++	switch (slot->host.ios.vccq) {
++	case vccq_330:
++		if (sc->vqmmc == NULL || !sc->vqmmc_330) {
++			/* Nothing to switch: the I/O voltage is fixed. */
++			return (0);
++		}
++		uvolt = 3300000;
++		break;
++	case vccq_180:
++		if (sc->vqmmc == NULL || !sc->vqmmc_180 ||
++		    (slot->host.caps & MMC_CAP_SIGNALING_180) == 0) {
++			return (EINVAL);
++		}
++		uvolt = 1800000;
++		break;
++	default:
++		return (EINVAL);
++	}
++
++	/* The card sees the switch as the clock stopping for 5 ms. */
++	mtx_lock(&slot->mtx);
++	clk = bus_read_2(mem, SDHCI_CLOCK_CONTROL);
++	bus_write_2(mem, SDHCI_CLOCK_CONTROL, clk & ~SDHCI_CLOCK_CARD_EN);
++	if (slot->host.ios.vccq == vccq_330) {
++		hostctrl2 = bus_read_2(mem, SDHCI_HOST_CONTROL2);
++		bus_write_2(mem, SDHCI_HOST_CONTROL2,
++		    hostctrl2 & ~SDHCI_CTRL2_S18_ENABLE);
++	}
++	mtx_unlock(&slot->mtx);
++
++	/* A probe powers the slot off first: reset the card for real. */
++	if (slot->host.ios.vccq == vccq_330 &&
++	    slot->host.ios.power_mode == power_off) {
++		err = regulator_set_voltage(sc->vqmmc, uvolt, uvolt);
++		bcm2712_sdhci_power_cycle(dev);
++	} else {
++		err = regulator_set_voltage(sc->vqmmc, uvolt, uvolt);
++	}
++
++	mtx_lock(&slot->mtx);
++	if (err == 0 && slot->host.ios.vccq == vccq_180) {
++		hostctrl2 = bus_read_2(mem, SDHCI_HOST_CONTROL2);
++		bus_write_2(mem, SDHCI_HOST_CONTROL2,
++		    hostctrl2 | SDHCI_CTRL2_S18_ENABLE);
++	}
++	mtx_unlock(&slot->mtx);
++	if (err != 0) {
++		device_printf(dev, "cannot set vqmmc-supply to %d uV: %d\n",
++		    uvolt, err);
++	}
++
++	/* The spec gives the regulator 5 ms to settle. */
++	DELAY(5000);
++
++	mtx_lock(&slot->mtx);
++	if (err == 0 && slot->host.ios.vccq == vccq_180 &&
++	    (bus_read_2(mem, SDHCI_HOST_CONTROL2) &
++	    SDHCI_CTRL2_S18_ENABLE) == 0) {
++		/* The controller drops the bit if the switch did not take. */
++		err = EAGAIN;
++		device_printf(dev, "1.8 V Signaling Enable did not stick\n");
++	}
++	bus_write_2(mem, SDHCI_CLOCK_CONTROL, clk);
++	mtx_unlock(&slot->mtx);
++
++	/*
++	 * After CMD11 the card holds DAT[3:0] low until it signals at 1.8 V
++	 * and sees the clock again, then lets them go high.
++	 */
++	if (err == 0 && slot->host.ios.vccq == vccq_180 &&
++	    (clk & SDHCI_CLOCK_CARD_EN) != 0) {
++		DELAY(1000);
++		state = bus_read_4(mem, SDHCI_PRESENT_STATE);
++		if ((state & SDHCI_STATE_DAT_MASK) != SDHCI_STATE_DAT_MASK) {
++			err = EIO;
++			device_printf(dev, "card still holds DAT[3:0] low after "
++			    "the 1.8 V switch (present state %#x)\n", state);
++		}
++	}
++	return (err);
++}
++
++static int
++bcm2712_sdhci_switch_vccq(device_t dev, device_t reqdev)
++{
++
++	return (bcm2712_sdhci_slot_switch_vccq(dev, device_get_ivars(reqdev)));
++}
++
++/*
++ * UHS Mode Select, by timing rather than by clock as the generic version
++ * does.  At 3.3 V the field is left at zero, as it always was here: it only
++ * means something to the controller with 1.8 V Signaling Enable set.
++ */
++static void
++bcm2712_sdhci_set_uhs_timing(device_t dev, struct sdhci_slot *slot)
++{
++	struct bcm2712_sdhci_softc *sc = device_get_softc(dev);
++	struct resource *mem;
++	uint16_t clk, hostctrl2, mode;
++
++	mtx_assert(&slot->mtx, MA_OWNED);
++	mem = sc->fdt.mem_res[slot->num];
++	hostctrl2 = bus_read_2(mem, SDHCI_HOST_CONTROL2);
++	mode = SDHCI_CTRL2_UHS_SDR12;
++	if (hostctrl2 & SDHCI_CTRL2_S18_ENABLE) {
++		switch (slot->host.ios.timing) {
++		case bus_timing_hs:
++		case bus_timing_uhs_sdr25:
++			mode = SDHCI_CTRL2_UHS_SDR25;
++			break;
++		case bus_timing_uhs_sdr50:
++			mode = SDHCI_CTRL2_UHS_SDR50;
++			break;
++		case bus_timing_uhs_sdr104:
++		case bus_timing_mmc_hs200:
++			mode = SDHCI_CTRL2_UHS_SDR104;
++			break;
++		case bus_timing_uhs_ddr50:
++		case bus_timing_mmc_ddr52:
++			mode = SDHCI_CTRL2_UHS_DDR50;
++			break;
++		default:
++			break;
++		}
++	}
++	if ((hostctrl2 & SDHCI_CTRL2_UHS_MASK) == mode) {
++		return;
++	}
++
++	/* The spec has the SD clock stopped while the mode changes. */
++	clk = bus_read_2(mem, SDHCI_CLOCK_CONTROL);
++	bus_write_2(mem, SDHCI_CLOCK_CONTROL, clk & ~SDHCI_CLOCK_CARD_EN);
++	hostctrl2 &= ~SDHCI_CTRL2_UHS_MASK;
++	bus_write_2(mem, SDHCI_HOST_CONTROL2, hostctrl2 | mode);
++	bus_write_2(mem, SDHCI_CLOCK_CONTROL, clk);
++}
++
++/*
++ * Leave the card as the boot ROM expects to find it after a warm reboot:
++ * powered, and at 3.3 V signaling.  Only a power cycle gets a UHS-I card
++ * there, and the GPIOs behind both regulators are in the always-on domain,
++ * so a reset need not do it.
++ */
++static int
++bcm2712_sdhci_shutdown(device_t dev)
++{
++	struct bcm2712_sdhci_softc *sc = device_get_softc(dev);
++	int i;
++
++	if (sc->vqmmc == NULL || sc->uhs_caps2 == 0) {
++		return (0);
++	}
++	for (i = 0; i < sc->fdt.num_slots; i++) {
++		mtx_lock(&sc->fdt.slots[i].mtx);
++		bus_write_2(sc->fdt.mem_res[i], SDHCI_CLOCK_CONTROL, 0);
++		bus_write_2(sc->fdt.mem_res[i], SDHCI_HOST_CONTROL2, 0);
++		mtx_unlock(&sc->fdt.slots[i].mtx);
++	}
++	(void)regulator_set_voltage(sc->vqmmc, 3300000, 3300000);
++	bcm2712_sdhci_power_cycle(dev);
++	return (0);
++}
++
+ static device_method_t bcm2712_sdhci_methods[] = {
+ 	/* device_if */
+ 	DEVMETHOD(device_probe,		bcm2712_sdhci_probe),
+ 	DEVMETHOD(device_attach,	bcm2712_sdhci_attach),
++	DEVMETHOD(device_shutdown,	bcm2712_sdhci_shutdown),
++
++	/* mmcbr_if, for mmc(4); MMCCAM uses sdhci_switch_vccq */
++	DEVMETHOD(mmcbr_switch_vccq,	bcm2712_sdhci_switch_vccq),
++	DEVMETHOD(mmcbr_tune,		sdhci_generic_tune),
++	DEVMETHOD(mmcbr_retune,		sdhci_generic_retune),
+ 
+ 	/* SDHCI registers accessors */
+ 	DEVMETHOD(sdhci_read_4,		bcm2712_sdhci_read_4),
++	DEVMETHOD(sdhci_set_uhs_timing,	bcm2712_sdhci_set_uhs_timing),
++	DEVMETHOD(sdhci_switch_vccq,	bcm2712_sdhci_slot_switch_vccq),
+ 
+ 	DEVMETHOD_END
+ };
+-- 
+2.47.3
+
