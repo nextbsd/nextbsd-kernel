@@ -1,0 +1,980 @@
+From 7c8a5da2d2ed5c57bd6624b2fbb7a9f90069dace Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:07:01 +0000
+Subject: [PATCH 125/126] NextBSD: MMCCAM: switch SD cards to 1.8 V and UHS-I
+ modes
+
+Under MMCCAM an SD card never left 3.3 V high speed (50 MHz, about
+21 MB/s on a Raspberry Pi 5, nextbsd/nextbsd#921), even on hosts and
+cards that do UHS-I:
+
+ - the probe switched only the host to 1.8 V when the card set S18A,
+   without CMD11, so card and host could end up at different voltages;
+ - sdhci(4) under MMCCAM recorded MMC_VCCQ but never touched the
+   hardware, and it has no tuning under MMCCAM (sdhci_exec_tuning()
+   needs slot->req, which MMCCAM does not use);
+ - sdda only knew HS for SD cards and put them back to 3.3 V.
+
+The probe now sends CMD11 once a ready card answers S18A to an ACMD41
+that carried S18R, then switches the host through a queued
+XPT_MMC_SET_TRAN_SETTINGS. sdhci completes that one from
+taskqueue_thread, because a regulator may sleep and the SIM lock is
+held in sdhci_cam_action(). A failed switch power cycles the card and
+probes it again without S18R, at 3.3 V. Every probe power-off asks for
+3.3 V, since only a power cycle brings a card back from 1.8 V.
+
+sdhci gains an MMCCAM switch_vccq method (SDHCI_SWITCH_VCCQ); hosts
+without one are offered no 1.8 V under MMCCAM, so nothing changes for
+them. HISPD is set for SDR25 and faster, SDHCI_SET_UHS_TIMING is
+called on every ios update, and a polled tuning procedure runs for
+SDR104, HS200 and SDR50 where the controller asks for it, with
+re-tuning before the next request when the timer, the controller or a
+CRC error asks for it.
+
+sdda, for a card at 1.8 V, picks the fastest of SDR104, DDR50, SDR50
+and SDR25 that both sides support (CMD6 group 1), sets the host timing
+and clock, and tunes. If tuning fails it tries the next slower mode.
+---
+ sys/cam/cam_ccb.h        |   1 +
+ sys/cam/mmc/mmc_da.c     | 215 ++++++++++++++++++++++-----
+ sys/cam/mmc/mmc_xpt.c    | 107 +++++++++++---
+ sys/dev/mmc/mmcreg.h     |   3 +
+ sys/dev/sdhci/sdhci.c    | 303 +++++++++++++++++++++++++++++++++++++--
+ sys/dev/sdhci/sdhci.h    |   2 +
+ sys/dev/sdhci/sdhci_if.m |  20 +++
+ 7 files changed, 590 insertions(+), 61 deletions(-)
+
+diff --git a/sys/cam/cam_ccb.h b/sys/cam/cam_ccb.h
+index 1f110686a..fe11d8955 100644
+--- a/sys/cam/cam_ccb.h
++++ b/sys/cam/cam_ccb.h
+@@ -1095,6 +1095,7 @@ struct ccb_trans_settings_mmc {
+ #define MMC_BT		(1 << 6)
+ #define MMC_BM		(1 << 7)
+ #define MMC_VCCQ        (1 << 8)
++#define MMC_TUNE	(1 << 9)	/* Tune the sampling clock at this ios */
+ 	uint32_t ios_valid;
+ /* The folowing is used only for GET_TRAN_SETTINGS */
+ 	uint32_t	host_ocr;
+diff --git a/sys/cam/mmc/mmc_da.c b/sys/cam/mmc/mmc_da.c
+index 322141a72..768d91559 100644
+--- a/sys/cam/mmc/mmc_da.c
++++ b/sys/cam/mmc/mmc_da.c
+@@ -1091,7 +1091,7 @@ sdda_start_init_task(void *context, int pending)
+ 	xpt_free_ccb(new_ccb);
+ }
+ 
+-static void
++static int
+ sdda_set_bus_width(struct cam_periph *periph, union ccb *ccb, int width)
+ {
+ 	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
+@@ -1130,7 +1130,7 @@ sdda_set_bus_width(struct cam_periph *periph, union ccb *ccb, int width)
+ 
+ 	if (err != MMC_ERR_NONE) {
+ 		CAM_DEBUG(periph->path, CAM_DEBUG_PERIPH, ("Error %d when setting bus width on the card\n", err));
+-		return;
++		return (err);
+ 	}
+ 	/* Now card is done, set the host to the same width */
+ 	struct ccb_trans_settings_mmc *cts;
+@@ -1143,6 +1143,153 @@ sdda_set_bus_width(struct cam_periph *periph, union ccb *ccb, int width)
+ 	cts->ios.bus_width = width;
+ 	cts->ios_valid = MMC_BW;
+ 	xpt_action(ccb);
++	return (MMC_ERR_NONE);
++}
++
++/*
++ * The signaling voltage goes through the queued XPT_MMC_SET_TRAN_SETTINGS,
++ * run with cam_periph_runccb(): a host may have to sleep on a regulator to
++ * switch it, which it cannot do inside a synchronous XPT_SET_TRAN_SETTINGS.
++ */
++static int
++sdda_set_vccq(struct cam_periph *periph, union ccb *ccb, enum mmc_vccq vccq)
++{
++	struct ccb_trans_settings_mmc *cts;
++
++	cts = &ccb->cts.proto_specific.mmc;
++	ccb->ccb_h.func_code = XPT_MMC_SET_TRAN_SETTINGS;
++	ccb->ccb_h.flags = CAM_DIR_NONE;
++	ccb->ccb_h.retry_count = 0;
++	ccb->ccb_h.timeout = 1000;
++	cts->ios.vccq = vccq;
++	cts->ios_valid = MMC_VCCQ;
++	cam_periph_runccb(ccb, NULL, CAM_FLAG_NONE, /*sense_flags*/0, NULL);
++	if ((ccb->ccb_h.status & CAM_STATUS_MASK) != CAM_REQ_CMP) {
++		return (EIO);
++	}
++	return (0);
++}
++
++static void
++sdda_set_host_timing(union ccb *ccb, enum mmc_bus_timing timing, int clock)
++{
++	struct ccb_trans_settings_mmc *cts;
++
++	cts = &ccb->cts.proto_specific.mmc;
++	ccb->ccb_h.func_code = XPT_SET_TRAN_SETTINGS;
++	ccb->ccb_h.flags = CAM_DIR_NONE;
++	ccb->ccb_h.retry_count = 0;
++	ccb->ccb_h.timeout = 100;
++	ccb->ccb_h.cbfcnp = NULL;
++	cts->ios.timing = timing;
++	cts->ios.clock = clock;
++	cts->ios_valid = MMC_BT | MMC_CLK;
++	xpt_action(ccb);
++}
++
++/* Returns 0 also when the host has nothing to tune at this timing. */
++static int
++sdda_tune(union ccb *ccb)
++{
++	struct ccb_trans_settings_mmc *cts;
++
++	cts = &ccb->cts.proto_specific.mmc;
++	ccb->ccb_h.func_code = XPT_SET_TRAN_SETTINGS;
++	ccb->ccb_h.flags = CAM_DIR_NONE;
++	ccb->ccb_h.retry_count = 0;
++	ccb->ccb_h.timeout = 1000;
++	ccb->ccb_h.cbfcnp = NULL;
++	cts->ios_valid = MMC_TUNE;
++	xpt_action(ccb);
++	if ((ccb->ccb_h.status & CAM_STATUS_MASK) != CAM_REQ_CMP) {
++		return (EIO);
++	}
++	return (0);
++}
++
++/*
++ * UHS-I bus speed modes, fastest first.  DDR50 is tried before SDR50: both
++ * carry 50 MB/s, and DDR50 needs no tuning.  SDR25 is the last resort for a
++ * card that is already signaling at 1.8 V, where plain high speed no longer
++ * exists.
++ */
++static const struct sdda_uhs_mode {
++	enum mmc_bus_timing	timing;
++	uint32_t		host_cap;
++	uint8_t			function;	/* CMD6 function group 1 */
++	int			clock;
++	const char		*name;
++} sdda_uhs_modes[] = {
++	{ bus_timing_uhs_sdr104, MMC_CAP_UHS_SDR104, SD_SWITCH_SDR104_MODE,
++	    SD_SDR104_MAX, "SDR104" },
++	{ bus_timing_uhs_ddr50, MMC_CAP_UHS_DDR50, SD_SWITCH_DDR50,
++	    SD_DDR50_MAX, "DDR50" },
++	{ bus_timing_uhs_sdr50, MMC_CAP_UHS_SDR50, SD_SWITCH_SDR50_MODE,
++	    SD_SDR50_MAX, "SDR50" },
++	{ bus_timing_uhs_sdr25, MMC_CAP_UHS_SDR25, SD_SWITCH_HS_MODE,
++	    SD_SDR25_MAX, "SDR25" },
++};
++
++/*
++ * Select the fastest UHS-I mode that card and host share, for a card that
++ * the probe has switched to 1.8 V signaling.  card_functions is the function
++ * group 1 support mask from CMD6 in check mode.  Leaves the bus 4 bits wide
++ * on success; on failure the caller falls back to the high-speed setup.
++ */
++static bool
++sdda_set_uhs(struct cam_periph *periph, union ccb *ccb, uint32_t host_caps,
++    int host_f_max, uint16_t card_functions)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	const struct sdda_uhs_mode *m;
++	uint8_t res[64];
++	int clock, err;
++	u_int i;
++
++	/* The SD spec has UHS-I modes selected on a 4-bit bus only. */
++	if ((host_caps & MMC_CAP_4_BIT_DATA) == 0 ||
++	    (softc->scr.bus_widths & SD_SCR_BUS_WIDTH_4) == 0) {
++		return (false);
++	}
++	if (sdda_set_bus_width(periph, ccb, bus_width_4) != MMC_ERR_NONE) {
++		return (false);
++	}
++
++	for (i = 0; i < nitems(sdda_uhs_modes); i++) {
++		m = &sdda_uhs_modes[i];
++		if ((host_caps & m->host_cap) == 0 ||
++		    (card_functions & (1 << m->function)) == 0) {
++			continue;
++		}
++		err = mmc_sd_switch(periph, ccb, SD_SWITCH_MODE_SET,
++		    SD_SWITCH_GROUP1, m->function, res);
++		/* Bits 379:376 of the status name the function now in use. */
++		if (err != MMC_ERR_NONE || (res[16] & 0xf) != m->function) {
++			CAM_DEBUG(periph->path, CAM_DEBUG_PERIPH,
++			    ("Card refused %s: err %d, function %d\n", m->name,
++			    err, res[16] & 0xf));
++			continue;
++		}
++		clock = imin(host_f_max, m->clock);
++		sdda_set_host_timing(ccb, m->timing, clock);
++		if (sdda_tune(ccb) != 0) {
++			xpt_print(periph->path, "%s tuning failed, trying "
++			    "a slower mode\n", m->name);
++			/*
++			 * Talk to the card at a clock every mode allows
++			 * before asking it for the next one: untuned,
++			 * the failed mode's clock may not be sampled right.
++			 */
++			sdda_set_host_timing(ccb, bus_timing_uhs_sdr12,
++			    SD_SDR12_MAX);
++			continue;
++		}
++		softc->card_f_max = clock;
++		xpt_print(periph->path, "UHS-I %s, %d MHz, 1.8 V signaling\n",
++		    m->name, clock / 1000000);
++		return (true);
++	}
++	return (false);
+ }
+ 
+ static inline const char
+@@ -1213,6 +1360,8 @@ sdda_start_init(void *context, union ccb *start_ccb)
+ 	int err;
+ 	int host_f_max;
+ 	uint8_t card_type;
++	enum mmc_vccq vccq;
++	uint16_t card_functions;
+ 
+ 	CAM_DEBUG(periph->path, CAM_DEBUG_TRACE, ("sdda_start_init\n"));
+ 	/* periph was held for us when this task was enqueued */
+@@ -1294,6 +1443,9 @@ sdda_start_init(void *context, union ccb *start_ccb)
+ 		panic("Cannot get max host freq");
+ 	host_f_max = cts->host_f_max;
+ 	host_caps = cts->host_caps;
++	/* The probe has already moved a UHS-I card to 1.8 V, or not. */
++	vccq = cts->ios.vccq;
++	card_functions = 0;
+ 	if (cts->ios.bus_width != bus_width_1)
+ 		panic("Bus width in ios is not 1-bit");
+ 
+@@ -1315,6 +1467,8 @@ sdda_start_init(void *context, union ccb *start_ccb)
+ 			if ((softc->scr.sda_vsn >= 1) && (softc->csd.ccc & (1<<10))) {
+ 				mmc_sd_switch(periph, start_ccb, SD_SWITCH_MODE_CHECK,
+ 					      SD_SWITCH_GROUP1, SD_SWITCH_NOCHANGE, res);
++				/* Function group 1 support, bits 415:400. */
++				card_functions = (res[12] << 8) | res[13];
+ 				if (res[13] & 2) {
+ 					CAM_DEBUG(periph->path, CAM_DEBUG_PERIPH, ("Card supports HS\n"));
+ 					softc->card_f_max = SD_HS_MAX;
+@@ -1372,6 +1526,13 @@ sdda_start_init(void *context, union ccb *start_ccb)
+ 	}
+ 	int f_max;
+ finish_hs_tests:
++	if ((mmcp->card_features & CARD_FEATURE_MMC) == 0 &&
++	    vccq == vccq_180 &&
++	    sdda_set_uhs(periph, start_ccb, host_caps, host_f_max,
++	    card_functions)) {
++		/* Bus width, timing and clock are all set. */
++		goto bus_ready;
++	}
+ 	f_max = min(host_f_max, softc->card_f_max);
+ 	CAM_DEBUG(periph->path, CAM_DEBUG_PERIPH, ("Set SD freq to %d MHz (min out of host f=%d MHz and card f=%d MHz)\n", f_max  / 1000000, host_f_max / 1000000, softc->card_f_max / 1000000));
+ 
+@@ -1383,44 +1544,29 @@ sdda_start_init(void *context, union ccb *start_ccb)
+ 			f_max = 25000000;
+ 		}
+ 	}
+-	/* If possible, set lower-level signaling */
++	/*
++	 * If possible, set lower-level signaling.  eMMC only: an SD card's
++	 * signaling voltage was settled by the probe, and a UHS-I card that
++	 * has switched to 1.8 V cannot go back to 3.3 V without a power cycle.
++	 */
+ 	enum mmc_bus_timing timing;
++	enum mmc_vccq mmc_vccq;
+ 	/* FIXME: MMCCAM supports max. bus_timing_mmc_ddr52 at the moment. */
+-	for (timing = bus_timing_mmc_ddr52; timing > bus_timing_normal; timing--) {
++	for (timing = bus_timing_mmc_ddr52;
++	    (mmcp->card_features & CARD_FEATURE_MMC) != 0 &&
++	    timing > bus_timing_normal; timing--) {
+ 		if (isset(&softc->vccq_120, timing)) {
+-			/* Set VCCQ = 1.2V */
+-			start_ccb->ccb_h.func_code = XPT_SET_TRAN_SETTINGS;
+-			start_ccb->ccb_h.flags = CAM_DIR_NONE;
+-			start_ccb->ccb_h.retry_count = 0;
+-			start_ccb->ccb_h.timeout = 100;
+-			start_ccb->ccb_h.cbfcnp = NULL;
+-			cts->ios.vccq = vccq_120;
+-			cts->ios_valid = MMC_VCCQ;
+-			xpt_action(start_ccb);
+-			break;
++			mmc_vccq = vccq_120;
+ 		} else if (isset(&softc->vccq_180, timing)) {
+-			/* Set VCCQ = 1.8V */
+-			start_ccb->ccb_h.func_code = XPT_SET_TRAN_SETTINGS;
+-			start_ccb->ccb_h.flags = CAM_DIR_NONE;
+-			start_ccb->ccb_h.retry_count = 0;
+-			start_ccb->ccb_h.timeout = 100;
+-			start_ccb->ccb_h.cbfcnp = NULL;
+-			cts->ios.vccq = vccq_180;
+-			cts->ios_valid = MMC_VCCQ;
+-			xpt_action(start_ccb);
+-			break;
++			mmc_vccq = vccq_180;
+ 		} else {
+-			/* Set VCCQ = 3.3V */
+-			start_ccb->ccb_h.func_code = XPT_SET_TRAN_SETTINGS;
+-			start_ccb->ccb_h.flags = CAM_DIR_NONE;
+-			start_ccb->ccb_h.retry_count = 0;
+-			start_ccb->ccb_h.timeout = 100;
+-			start_ccb->ccb_h.cbfcnp = NULL;
+-			cts->ios.vccq = vccq_330;
+-			cts->ios_valid = MMC_VCCQ;
+-			xpt_action(start_ccb);
+-			break;
++			mmc_vccq = vccq_330;
++		}
++		if (sdda_set_vccq(periph, start_ccb, mmc_vccq) != 0) {
++			CAM_DEBUG(periph->path, CAM_DEBUG_PERIPH,
++			    ("Cannot set VCCQ %d\n", mmc_vccq));
+ 		}
++		break;
+ 	}
+ 
+ 	/* Set frequency on the controller */
+@@ -1458,6 +1604,7 @@ sdda_start_init(void *context, union ccb *start_ccb)
+ 		   bus_width_str(max_card_bus_width)));
+ 	sdda_set_bus_width(periph, start_ccb, desired_bus_width);
+ 
++bus_ready:
+ 	softc->state = SDDA_STATE_NORMAL;
+ 
+ 	cam_periph_unhold(periph);
+diff --git a/sys/cam/mmc/mmc_xpt.c b/sys/cam/mmc/mmc_xpt.c
+index eabc8f5c8..e1d4dc9b4 100644
+--- a/sys/cam/mmc/mmc_xpt.c
++++ b/sys/cam/mmc/mmc_xpt.c
+@@ -98,6 +98,8 @@ typedef enum {
+ 	PROBE_SDIO_INIT,
+ 	PROBE_MMC_INIT,
+ 	PROBE_SEND_APP_OP_COND,
++	PROBE_VOLTAGE_SWITCH,
++	PROBE_SWITCH_VCCQ,
+ 	PROBE_GET_CID,
+ 	PROBE_GET_CSD,
+ 	PROBE_SEND_RELATIVE_ADDR,
+@@ -122,6 +124,8 @@ static char *probe_action_text[] = {
+ 	"PROBE_SDIO_INIT",
+ 	"PROBE_MMC_INIT",
+ 	"PROBE_SEND_APP_OP_COND",
++	"PROBE_VOLTAGE_SWITCH",
++	"PROBE_SWITCH_VCCQ",
+ 	"PROBE_GET_CID",
+ 	"PROBE_GET_CSD",
+ 	"PROBE_SEND_RELATIVE_ADDR",
+@@ -179,6 +183,7 @@ typedef struct {
+ 	uint32_t	flags;
+ #define PROBE_FLAG_ACMD_SENT	0x1 /* CMD55 is sent, card expects ACMD */
+ #define PROBE_FLAG_HOST_CAN_DO_18V   0x2 /* Host can do 1.8V signaling */
++#define PROBE_FLAG_NO_18V	0x4 /* 1.8V switch failed, stay at 3.3V */
+ 	uint8_t         acmd41_count; /* how many times ACMD41 has been issued */
+ 	struct cam_periph *periph;
+ } mmcprobe_softc;
+@@ -621,7 +626,13 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+ 		CAM_DEBUG(start_ccb->ccb_h.path, CAM_DEBUG_PROBE, ("power off the card\n"));
+ 		init_standard_ccb(start_ccb, XPT_MMC_SET_TRAN_SETTINGS);
+ 		cts->ios.power_mode = power_off;
+-		cts->ios_valid = MMC_PM;
++		/*
++		 * A card starts out signaling at 3.3 V, and the host has to as
++		 * well: the bus may still be at 1.8 V from the card that was
++		 * there before, or from a failed switch.
++		 */
++		cts->ios.vccq = vccq_330;
++		cts->ios_valid = MMC_PM | MMC_VCCQ;
+ 		break;
+ 
+ 	case PROBE_GET_HOST_OCR:
+@@ -730,8 +741,10 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+ 			 * XXX: Don't set CCS if no response to CMD8.
+ 			 */
+ 			uint32_t cmd_arg = MMC_OCR_CCS | mmcp->card_ocr; /* CCS + ocr */
+-			if (softc->acmd41_count < 10 && mmcp->card_ocr != 0 )
++			if (softc->acmd41_count < 10 && mmcp->card_ocr != 0 &&
++			    (softc->flags & PROBE_FLAG_NO_18V) == 0) {
+ 				cmd_arg |= MMC_OCR_S18R;
++			}
+ 			mmcio->cmd.arg = cmd_arg;
+ 			mmcio->cmd.flags = MMC_RSP_R3 | MMC_CMD_BCR;
+ 			softc->acmd41_count++;
+@@ -743,6 +756,28 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+ 		mmcio->stop.opcode = 0;
+ 		break;
+ 
++	case PROBE_VOLTAGE_SWITCH:
++		CAM_DEBUG(start_ccb->ccb_h.path, CAM_DEBUG_PROBE,
++		    ("Start with PROBE_VOLTAGE_SWITCH\n"));
++		init_standard_ccb(start_ccb, XPT_MMC_IO);
++		mmcio->cmd.opcode = SD_VOLTAGE_SWITCH; /* CMD 11 */
++		mmcio->cmd.arg = 0;
++		mmcio->cmd.flags = MMC_RSP_R1 | MMC_CMD_AC;
++		mmcio->stop.opcode = 0;
++		break;
++
++	case PROBE_SWITCH_VCCQ:
++		/*
++		 * Queued (XPT_MMC_SET_TRAN_SETTINGS) because the host may have
++		 * to sleep on a regulator to switch.
++		 */
++		CAM_DEBUG(start_ccb->ccb_h.path, CAM_DEBUG_PROBE,
++		    ("Start with PROBE_SWITCH_VCCQ\n"));
++		init_standard_ccb(start_ccb, XPT_MMC_SET_TRAN_SETTINGS);
++		cts->ios.vccq = vccq_180;
++		cts->ios_valid = MMC_VCCQ;
++		break;
++
+ 	case PROBE_GET_CID: /* XXX move to mmc_da */
+ 		init_standard_ccb(start_ccb, XPT_MMC_IO);
+ 		mmcio->cmd.opcode = MMC_ALL_SEND_CID;
+@@ -1069,23 +1104,21 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+ 				mmcp->card_features |= CARD_FEATURE_SDHC;
+ 			}
+ 
+-			/* Whether the card supports 1.8V signaling */
+-			if (mmcio->cmd.resp[0] & MMC_OCR_S18A) {
++			/*
++			 * A ready card that accepted the 1.8 V request
++			 * (S18R in, S18A out) waits for CMD11 before it
++			 * changes its signaling; switching only the host, as
++			 * this used to, leaves the two at different voltages.
++			 * The answer to the first, inquiry ACMD41 carries no
++			 * meaningful S18A, hence the busy and S18R checks.
++			 */
++			if ((mmcio->cmd.resp[0] & MMC_OCR_CARD_BUSY) &&
++			    (mmcio->cmd.arg & MMC_OCR_S18R) &&
++			    (mmcio->cmd.resp[0] & MMC_OCR_S18A) &&
++			    (softc->flags & PROBE_FLAG_HOST_CAN_DO_18V)) {
+ 				CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
+-					  ("Card supports 1.8V signaling\n"));
+-				mmcp->card_features |= CARD_FEATURE_18V;
+-				if (softc->flags & PROBE_FLAG_HOST_CAN_DO_18V) {
+-					CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
+-						  ("Host supports 1.8V signaling. Switch voltage!\n"));
+-					done_ccb->ccb_h.func_code = XPT_SET_TRAN_SETTINGS;
+-					done_ccb->ccb_h.flags = CAM_DIR_NONE;
+-					done_ccb->ccb_h.retry_count = 0;
+-					done_ccb->ccb_h.timeout = 100;
+-					done_ccb->ccb_h.cbfcnp = NULL;
+-					done_ccb->cts.proto_specific.mmc.ios.vccq = vccq_180;
+-					done_ccb->cts.proto_specific.mmc.ios_valid = MMC_VCCQ;
+-					xpt_action(done_ccb);
+-				}
++				    ("Card accepts 1.8V signaling, switching\n"));
++				PROBE_SET_ACTION(softc, PROBE_VOLTAGE_SWITCH);
+ 			}
+ 		} else {
+ 			CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
+@@ -1096,6 +1129,44 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+ 
+ 		break;
+ 	}
++	case PROBE_VOLTAGE_SWITCH:
++	case PROBE_SWITCH_VCCQ:
++	{
++		struct mmc_params *mmcp = &path->device->mmc_ident_data;
++		bool failed;
++
++		if (softc->action == PROBE_VOLTAGE_SWITCH) {
++			failed = done_ccb->mmcio.cmd.error != MMC_ERR_NONE;
++		} else {
++			failed = (done_ccb->ccb_h.status & CAM_STATUS_MASK) !=
++			    CAM_REQ_CMP;
++		}
++		if (!failed) {
++			if (softc->action == PROBE_VOLTAGE_SWITCH) {
++				PROBE_SET_ACTION(softc, PROBE_SWITCH_VCCQ);
++			} else {
++				mmcp->card_features |= CARD_FEATURE_18V;
++				PROBE_SET_ACTION(softc, PROBE_GET_CID);
++			}
++			break;
++		}
++
++		/*
++		 * The SD spec leaves one way out of a failed switch: power
++		 * the card off and initialize it again without asking for
++		 * 1.8 V.  It then runs at 3.3 V, as it did before UHS-I.
++		 */
++		CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
++		    ("1.8V switch failed in %s, retrying at 3.3V\n",
++		    probe_action_text[softc->action]));
++		softc->flags |= PROBE_FLAG_NO_18V;
++		softc->flags &= ~PROBE_FLAG_ACMD_SENT;
++		softc->acmd41_count = 0;
++		mmcp->card_ocr = 0;
++		mmcp->card_features = 0;
++		PROBE_SET_ACTION(softc, PROBE_POWER_OFF);
++		break;
++	}
+ 	case PROBE_GET_CID: /* XXX move to mmc_da */
+ 	{
+ 		mmcio = &done_ccb->mmcio;
+diff --git a/sys/dev/mmc/mmcreg.h b/sys/dev/mmc/mmcreg.h
+index e5783249c..5ca13f7a0 100644
+--- a/sys/dev/mmc/mmcreg.h
++++ b/sys/dev/mmc/mmcreg.h
+@@ -340,6 +340,9 @@ struct mmc_request {
+ 
+ /* Class 10: Switch function commands */
+ #define	SD_SWITCH_FUNC		6
++
++/* Signal voltage switch to 1.8 V (UHS-I), class 0 */
++#define	SD_VOLTAGE_SWITCH	11
+ 			/* reserved: 34 */
+ 			/* reserved: 35 */
+ 			/* reserved: 36 */
+diff --git a/sys/dev/sdhci/sdhci.c b/sys/dev/sdhci/sdhci.c
+index b53b85bf4..8a7da19dd 100644
+--- a/sys/dev/sdhci/sdhci.c
++++ b/sys/dev/sdhci/sdhci.c
+@@ -126,6 +126,8 @@ static void sdhci_cam_poll(struct cam_sim *sim);
+ static int sdhci_cam_request(struct sdhci_slot *slot, union ccb *ccb);
+ static int sdhci_cam_settran_settings(struct sdhci_slot *slot, union ccb *ccb);
+ static int sdhci_cam_update_ios(struct sdhci_slot *slot);
++static void sdhci_cam_settran_task(void *arg, int pending);
++static int sdhci_cam_tune(struct sdhci_slot *slot, bool reset);
+ #endif
+ 
+ /* helper routines */
+@@ -1069,6 +1071,21 @@ sdhci_init_slot(device_t dev, struct sdhci_slot *slot, int num)
+ 	    MMC_CAP_MMC_HS400_180))
+ 		host_caps |= MMC_CAP_SIGNALING_120 | MMC_CAP_SIGNALING_180;
+ 
++#ifdef MMCCAM
++	/*
++	 * MMCCAM switches the signaling voltage through sdhci_switch_vccq
++	 * only, so a host that does not implement it stays at 3.3 V even if
++	 * it has an mmcbr_switch_vccq for mmc(4).  Offering 1.8 V without it
++	 * would have the probe send CMD11 and leave the card signaling at a
++	 * voltage the host never switched to.
++	 */
++	kobj_desc = &sdhci_switch_vccq_desc;
++	kobj_method = kobj_lookup_method(((kobj_t)dev)->ops->cls, NULL,
++	    kobj_desc);
++	if (kobj_method == &kobj_desc->deflt) {
++		host_caps &= ~(MMC_CAP_SIGNALING_120 | MMC_CAP_SIGNALING_180);
++	}
++#else
+ 	/*
+ 	 * Disable 1.2 V and 1.8 V signaling if the switch_vccq method is the
+ 	 * default NULL implementation.  Disable 1.2 V support if it's the
+@@ -1081,6 +1098,7 @@ sdhci_init_slot(device_t dev, struct sdhci_slot *slot, int num)
+ 		host_caps &= ~(MMC_CAP_SIGNALING_120 | MMC_CAP_SIGNALING_180);
+ 	else if (kobj_method->func == (kobjop_t)sdhci_generic_switch_vccq)
+ 		host_caps &= ~MMC_CAP_SIGNALING_120;
++#endif
+ 
+ 	/* Determine supported driver types (type B is always mandatory). */
+ 	if (caps2 & SDHCI_CAN_DRIVE_TYPE_A)
+@@ -1133,6 +1151,9 @@ sdhci_init_slot(device_t dev, struct sdhci_slot *slot, int num)
+ 	    "timeout", CTLFLAG_RWTUN, &slot->timeout, 0,
+ 	    "Maximum timeout for SDHCI transfers (in secs)");
+ 	TASK_INIT(&slot->card_task, 0, sdhci_card_task, slot);
++#ifdef MMCCAM
++	TASK_INIT(&slot->settran_task, 0, sdhci_cam_settran_task, slot);
++#endif
+ 	TIMEOUT_TASK_INIT(taskqueue_bus, &slot->card_delayed_task, 0,
+ 		sdhci_card_task, slot);
+ 	callout_init(&slot->card_poll_callout, 1);
+@@ -1192,6 +1213,9 @@ sdhci_cleanup_slot(struct sdhci_slot *slot)
+ 	callout_drain(&slot->retune_callout);
+ 	taskqueue_drain(taskqueue_bus, &slot->card_task);
+ 	taskqueue_drain_timeout(taskqueue_bus, &slot->card_delayed_task);
++#ifdef MMCCAM
++	taskqueue_drain(taskqueue_thread, &slot->settran_task);
++#endif
+ 
+ 	SDHCI_LOCK(slot);
+ 	d = slot->dev;
+@@ -2698,11 +2722,36 @@ sdhci_cam_action(struct cam_sim *sim, union ccb *ccb)
+ 		break;
+ 	}
+ 	case XPT_MMC_SET_TRAN_SETTINGS:
++		/*
++		 * A signaling voltage switch may have to sleep on a regulator,
++		 * which cannot happen under the SIM lock the caller holds.  This
++		 * function code is queued, so it can complete later from a
++		 * thread that holds no locks.  The single SIM opening keeps
++		 * other queued requests out until it does.
++		 */
++		if (ccb->cts.proto_specific.mmc.ios_valid & MMC_VCCQ) {
++			ccb->ccb_h.status = CAM_REQ_INPROG;
++			slot->settran_ccb = ccb;
++			taskqueue_enqueue(taskqueue_thread, &slot->settran_task);
++			return;
++		}
++		/* FALLTHROUGH */
+ 	case XPT_SET_TRAN_SETTINGS:
+ 		if (sdhci_debug > 1)
+ 			slot_printf(slot, "Got XPT_SET_TRAN_SETTINGS\n");
+-		sdhci_cam_settran_settings(slot, ccb);
+-		ccb->ccb_h.status = CAM_REQ_CMP;
++		/*
++		 * XPT_SET_TRAN_SETTINGS completes before xpt_action() returns,
++		 * so it cannot wait for the task above.
++		 */
++		if (ccb->cts.proto_specific.mmc.ios_valid & MMC_VCCQ) {
++			ccb->ccb_h.status = CAM_REQ_INVALID;
++			break;
++		}
++		if (sdhci_cam_settran_settings(slot, ccb) == 0) {
++			ccb->ccb_h.status = CAM_REQ_CMP;
++		} else {
++			ccb->ccb_h.status = CAM_REQ_CMP_ERR;
++		}
+ 		break;
+ 	case XPT_RESET_BUS:
+ 		if (sdhci_debug > 1)
+@@ -2769,6 +2818,8 @@ sdhci_cam_settran_settings(struct sdhci_slot *slot, union ccb *ccb)
+ 	struct mmc_ios *ios;
+ 	const struct mmc_ios *new_ios;
+ 	const struct ccb_trans_settings_mmc *cts;
++	enum mmc_vccq old_vccq;
++	int err;
+ 
+ 	ios = &slot->host.ios;
+ 	cts = &ccb->cts.proto_specific.mmc;
+@@ -2811,13 +2862,62 @@ sdhci_cam_settran_settings(struct sdhci_slot *slot, union ccb *ccb)
+ 			slot_printf(slot, "Bus mode => %d\n", ios->bus_mode);
+ 	}
+ 	if (cts->ios_valid & MMC_VCCQ) {
+-		ios->vccq = new_ios->vccq;
+-		if (sdhci_debug > 1)
+-			slot_printf(slot, "VCCQ => %d\n", ios->vccq);
++		if (sdhci_debug > 1) {
++			slot_printf(slot, "VCCQ => %d\n", new_ios->vccq);
++		}
+ 	}
+ 
+ 	/* XXX Provide a way to call a chip-specific IOS update, required for TI */
+-	return (sdhci_cam_update_ios(slot));
++	err = sdhci_cam_update_ios(slot);
++	if (err != 0) {
++		return (err);
++	}
++
++	/*
++	 * After the bus update, so that a switch requested together with
++	 * power_off finds the slot already powered down.
++	 */
++	if (cts->ios_valid & MMC_VCCQ) {
++		old_vccq = ios->vccq;
++		ios->vccq = new_ios->vccq;
++		err = SDHCI_SWITCH_VCCQ(slot->bus, slot);
++		if (err != 0) {
++			slot_printf(slot, "Cannot switch to %s signaling: %d\n",
++			    new_ios->vccq == vccq_180 ? "1.8 V" :
++			    new_ios->vccq == vccq_120 ? "1.2 V" : "3.3 V", err);
++			ios->vccq = old_vccq;
++			return (err);
++		}
++	}
++
++	if (cts->ios_valid & MMC_TUNE) {
++		err = sdhci_cam_tune(slot, true);
++		if (err != 0) {
++			return (err);
++		}
++	}
++	return (0);
++}
++
++static void
++sdhci_cam_settran_task(void *arg, int pending __unused)
++{
++	struct sdhci_slot *slot;
++	union ccb *ccb;
++
++	slot = arg;
++	ccb = slot->settran_ccb;
++	slot->settran_ccb = NULL;
++	if (ccb == NULL) {
++		return;
++	}
++
++	if (sdhci_cam_settran_settings(slot, ccb) == 0) {
++		ccb->ccb_h.status = CAM_REQ_CMP;
++	} else {
++		ccb->ccb_h.status = CAM_REQ_CMP_ERR;
++	}
++	xpt_done(ccb);
+ }
+ 
+ static int
+@@ -2831,6 +2931,13 @@ sdhci_cam_update_ios(struct sdhci_slot *slot)
+ 	SDHCI_LOCK(slot);
+ 	/* Do full reset on bus power down to clear from any state. */
+ 	if (ios->power_mode == power_off) {
++		/*
++		 * The card is gone or about to be re-initialized: whatever
++		 * sampling point was tuned for it no longer applies.
++		 */
++		callout_stop(&slot->retune_callout);
++		slot->opt &= ~SDHCI_TUNING_ENABLED;
++		slot->retune_req = 0;
+ 		WR4(slot, SDHCI_SIGNAL_ENABLE, 0);
+ 		sdhci_init(slot);
+ 	}
+@@ -2849,12 +2956,16 @@ sdhci_cam_update_ios(struct sdhci_slot *slot)
+ 	} else {
+ 		panic("Invalid bus width: %d", ios->bus_width);
+ 	}
+-	if (ios->timing == bus_timing_hs &&
+-	    !(slot->quirks & SDHCI_QUIRK_DONT_SET_HISPD_BIT))
++	/* UHS-I SDR25 and faster are high-speed timings for the host too. */
++	if ((ios->timing == bus_timing_hs ||
++	    ios->timing >= bus_timing_uhs_sdr25) &&
++	    !(slot->quirks & SDHCI_QUIRK_DONT_SET_HISPD_BIT)) {
+ 		slot->hostctrl |= SDHCI_CTRL_HISPD;
+-	else
++	} else {
+ 		slot->hostctrl &= ~SDHCI_CTRL_HISPD;
++	}
+ 	WR1(slot, SDHCI_HOST_CONTROL, slot->hostctrl);
++	SDHCI_SET_UHS_TIMING(slot->bus, slot);
+ 	/* Some controllers like reset after bus changes. */
+ 	if(slot->quirks & SDHCI_QUIRK_RESET_ON_IOS)
+ 		SDHCI_RESET(slot->bus, slot,
+@@ -2864,6 +2975,165 @@ sdhci_cam_update_ios(struct sdhci_slot *slot)
+ 	return (0);
+ }
+ 
++/*
++ * Tuning under MMCCAM.  sdhci_exec_tuning() cannot be used: it runs CMD19
++ * through slot->req and the completion interrupt, and MMCCAM requests are
++ * CCBs.  The procedure is short and only happens at card setup or after a
++ * re-tuning request, so it is run here by polling with the slot lock held,
++ * as in the SD Host Controller Simplified Specification's tuning flow chart.
++ */
++#define	SDHCI_CAM_TUNE_WAIT_US	50000	/* One tuning block, as Linux allows */
++
++static int
++sdhci_cam_exec_tuning(struct sdhci_slot *slot, bool reset)
++{
++	const struct mmc_ios *ios;
++	uint32_t intmask, opcode, len, status;
++	uint16_t hostctrl2;
++	int i, wait;
++	bool done;
++
++	SDHCI_ASSERT_LOCKED(slot);
++	if (slot->curcmd != NULL) {
++		return (EBUSY);
++	}
++
++	ios = &slot->host.ios;
++	if (ios->timing == bus_timing_mmc_hs200) {
++		opcode = MMC_SEND_TUNING_BLOCK_HS200;
++	} else {
++		opcode = MMC_SEND_TUNING_BLOCK;
++	}
++	if (opcode == MMC_SEND_TUNING_BLOCK_HS200 &&
++	    ios->bus_width == bus_width_8) {
++		len = MMC_TUNING_LEN_HS200;
++	} else {
++		len = MMC_TUNING_LEN;
++	}
++
++	/*
++	 * Latch only Buffer Read Ready and keep it off the interrupt line, so
++	 * that sdhci_generic_intr() neither sees nor acknowledges it.
++	 */
++	intmask = slot->intmask;
++	WR4(slot, SDHCI_SIGNAL_ENABLE, 0);
++	WR4(slot, SDHCI_INT_ENABLE, SDHCI_INT_DATA_AVAIL);
++	WR4(slot, SDHCI_INT_STATUS, SDHCI_INT_DATA_AVAIL);
++
++	hostctrl2 = RD2(slot, SDHCI_HOST_CONTROL2);
++	if (reset) {
++		hostctrl2 &= ~SDHCI_CTRL2_SAMPLING_CLOCK;
++	} else {
++		hostctrl2 |= SDHCI_CTRL2_SAMPLING_CLOCK;
++	}
++	WR2(slot, SDHCI_HOST_CONTROL2, hostctrl2 | SDHCI_CTRL2_EXEC_TUNING);
++
++	for (i = 0; i < MMC_TUNING_MAX; i++) {
++		for (wait = 1000; wait > 0; wait--) {
++			if (!(RD4(slot, SDHCI_PRESENT_STATE) &
++			    SDHCI_CMD_INHIBIT)) {
++				break;
++			}
++			DELAY(10);
++		}
++		WR2(slot, SDHCI_BLOCK_SIZE,
++		    SDHCI_MAKE_BLKSZ(slot->sdma_boundary, len));
++		WR2(slot, SDHCI_BLOCK_COUNT, 1);
++		WR4(slot, SDHCI_ARGUMENT, 0);
++		WR2(slot, SDHCI_TRANSFER_MODE, SDHCI_TRNS_READ);
++		WR2(slot, SDHCI_COMMAND_FLAGS, (opcode << 8) |
++		    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
++		    SDHCI_CMD_DATA);
++
++		done = false;
++		for (wait = SDHCI_CAM_TUNE_WAIT_US / 10; wait > 0; wait--) {
++			status = RD4(slot, SDHCI_INT_STATUS);
++			if (status & SDHCI_INT_DATA_AVAIL) {
++				done = true;
++				break;
++			}
++			DELAY(10);
++		}
++		if (!done) {
++			break;
++		}
++		WR4(slot, SDHCI_INT_STATUS, SDHCI_INT_DATA_AVAIL);
++		hostctrl2 = RD2(slot, SDHCI_HOST_CONTROL2);
++		if (!(hostctrl2 & SDHCI_CTRL2_EXEC_TUNING)) {
++			break;
++		}
++		if (opcode == MMC_SEND_TUNING_BLOCK) {
++			DELAY(1000);
++		}
++	}
++
++	/* Same restore as sdhci_exec_tuning(). */
++	slot->intmask = intmask;
++	WR4(slot, SDHCI_INT_ENABLE, intmask | SDHCI_INT_DMA_END |
++	    SDHCI_INT_RESPONSE);
++	WR4(slot, SDHCI_SIGNAL_ENABLE, intmask);
++
++	hostctrl2 = RD2(slot, SDHCI_HOST_CONTROL2);
++	if ((hostctrl2 & (SDHCI_CTRL2_EXEC_TUNING |
++	    SDHCI_CTRL2_SAMPLING_CLOCK)) == SDHCI_CTRL2_SAMPLING_CLOCK) {
++		slot->retune_req = 0;
++		return (0);
++	}
++
++	slot_printf(slot, "Tuning failed, using fixed sampling clock\n");
++	WR2(slot, SDHCI_HOST_CONTROL2, hostctrl2 & ~(SDHCI_CTRL2_EXEC_TUNING |
++	    SDHCI_CTRL2_SAMPLING_CLOCK));
++	SDHCI_RESET(slot->bus, slot, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
++	/*
++	 * Do not leave the request standing, or every following command
++	 * would try again; a CRC error asks for it anew.
++	 */
++	slot->retune_req = 0;
++	return (EIO);
++}
++
++static int
++sdhci_cam_tune(struct sdhci_slot *slot, bool reset)
++{
++	int err;
++
++	if (!(slot->opt & SDHCI_TUNING_SUPPORTED)) {
++		return (0);
++	}
++
++	/* SD has tuning for SDR104 and SDR50 only, eMMC for HS200. */
++	switch (slot->host.ios.timing) {
++	case bus_timing_uhs_sdr104:
++	case bus_timing_mmc_hs200:
++		break;
++	case bus_timing_uhs_sdr50:
++		if (slot->opt & SDHCI_SDR50_NEEDS_TUNING) {
++			break;
++		}
++		return (0);
++	default:
++		return (0);
++	}
++
++	SDHCI_LOCK(slot);
++	callout_stop(&slot->retune_callout);
++	slot->opt &= ~SDHCI_TUNING_ENABLED;
++	slot->retune_ticks = slot->retune_count * hz;
++	err = sdhci_cam_exec_tuning(slot, reset);
++	if (err == 0) {
++		slot->opt |= SDHCI_TUNING_ENABLED;
++		slot->intmask |= sdhci_tuning_intmask(slot);
++		WR4(slot, SDHCI_INT_ENABLE, slot->intmask);
++		WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask);
++		if (slot->retune_ticks) {
++			callout_reset(&slot->retune_callout, slot->retune_ticks,
++			    sdhci_retune, slot);
++		}
++	}
++	SDHCI_UNLOCK(slot);
++	return (err);
++}
++
+ static int
+ sdhci_cam_request(struct sdhci_slot *slot, union ccb *ccb)
+ {
+@@ -2891,6 +3161,21 @@ sdhci_cam_request(struct sdhci_slot *slot, union ccb *ccb)
+ 			panic("data->len = %d, data->flags = %d -- something is b0rked",
+ 			    (int)mmcio->cmd.data->len, mmcio->cmd.data->flags);
+ 	}
++	/*
++	 * MMCCAM has no layer that re-tunes between requests, as mmc(4) does,
++	 * so honor a request from a CRC error, the controller or the re-tuning
++	 * timer before the next command.  Without it a card in SDR104 whose
++	 * sampling point drifted would keep failing.
++	 */
++	if (__predict_false((slot->opt & SDHCI_TUNING_ENABLED) &&
++	    slot->retune_req != 0)) {
++		(void)sdhci_cam_exec_tuning(slot,
++		    (slot->retune_req & SDHCI_RETUNE_REQ_RESET) != 0);
++		if (slot->retune_ticks) {
++			callout_reset(&slot->retune_callout, slot->retune_ticks,
++			    sdhci_retune, slot);
++		}
++	}
+ 	slot->ccb = ccb;
+ 	slot->flags = 0;
+ 	sdhci_start(slot);
+diff --git a/sys/dev/sdhci/sdhci.h b/sys/dev/sdhci/sdhci.h
+index c5b2f2406..05a098653 100644
+--- a/sys/dev/sdhci/sdhci.h
++++ b/sys/dev/sdhci/sdhci.h
+@@ -415,6 +415,8 @@ struct sdhci_slot {
+ 	struct cam_sim	*sim;
+ 	struct mtx	sim_mtx;
+ 	u_char		card_present;	/* XXX Maybe derive this from elsewhere? */
++	struct task	settran_task;	/* Transfer settings that may sleep */
++	union ccb	*settran_ccb;	/* CCB settran_task completes */
+ #endif
+ };
+ 
+diff --git a/sys/dev/sdhci/sdhci_if.m b/sys/dev/sdhci/sdhci_if.m
+index c2f852d1c..112ada4d3 100644
+--- a/sys/dev/sdhci/sdhci_if.m
++++ b/sys/dev/sdhci/sdhci_if.m
+@@ -82,6 +82,14 @@ CODE {
+ 	{
+ 
+ 	}
++
++	static int
++	null_switch_vccq(device_t brdev __unused,
++	    struct sdhci_slot *slot __unused)
++	{
++
++		return (0);
++	}
+ }
+ 
+ INTERFACE sdhci;
+@@ -183,3 +191,15 @@ METHOD void reset {
+ 	struct sdhci_slot	*slot;
+ 	uint8_t			mask;
+ } DEFAULT sdhci_generic_reset;
++
++#
++# Switch the signaling voltage of a slot to slot->host.ios.vccq.  This is the
++# MMCCAM counterpart of mmcbr_switch_vccq: MMCCAM has no per-slot child
++# device to hand to that method.  It is called without the slot lock held and
++# may sleep, so that it can drive a vqmmc regulator.  Hosts that leave it
++# unimplemented are not offered 1.8 V signaling under MMCCAM.
++#
++METHOD int switch_vccq {
++	device_t		brdev;
++	struct sdhci_slot	*slot;
++} DEFAULT null_switch_vccq;
+-- 
+2.43.0
+
