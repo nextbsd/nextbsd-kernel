@@ -1,4 +1,4 @@
-From d8ea035def5013b6843e46776415ea4e0dcf3af9 Mon Sep 17 00:00:00 2001
+From bdce09448f8d3bf08e80b1ef076a80e4b6aaf1dd Mon Sep 17 00:00:00 2001
 From: probonopd <probonopd@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 13:07:02 +0000
 Subject: [PATCH 126/126] NextBSD: bcm2712_sdhci: UHS-I on the Pi 5 SD slot
@@ -24,12 +24,17 @@ that the card drives DAT[3:0] high. A return to 3.3 V that comes with
 power-off also power cycles vmmc, because only that brings a UHS card
 back to 3.3 V. A shutdown method does the same, so that the boot
 firmware finds the card at 3.3 V after a warm reboot.
+
+When there is no UHS-I, the reason is printed: no vqmmc-supply regulator,
+a regulator that cannot do both voltages, or no-1-8-v. A failed switch
+says whether 1.8V Signaling Enable did not stick or the card kept
+DAT[3:0] low.
 ---
- sys/arm/broadcom/bcm2835/bcm2712_sdhci.c | 315 ++++++++++++++++++++++-
- 1 file changed, 308 insertions(+), 7 deletions(-)
+ sys/arm/broadcom/bcm2835/bcm2712_sdhci.c | 327 ++++++++++++++++++++++-
+ 1 file changed, 320 insertions(+), 7 deletions(-)
 
 diff --git a/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c b/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
-index 5e073488a..d9f23cce7 100644
+index 5e073488a..66ebae712 100644
 --- a/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
 +++ b/sys/arm/broadcom/bcm2835/bcm2712_sdhci.c
 @@ -7,18 +7,24 @@
@@ -103,7 +108,7 @@ index 5e073488a..d9f23cce7 100644
  	struct resource *cfg;
  	uint32_t reg;
  	int rid;
-@@ -116,9 +141,65 @@ bcm2712_sdhci_route_cd(device_t dev, phandle_t node)
+@@ -116,9 +141,74 @@ bcm2712_sdhci_route_cd(device_t dev, phandle_t node)
  		reg |= SDIO_CFG_SD_PIN_SEL_CARD;
  		bus_write_4(cfg, SDIO_CFG_SD_PIN_SEL, reg);
  	}
@@ -136,6 +141,10 @@ index 5e073488a..d9f23cce7 100644
 +	if (regulator_get_by_ofw_property(dev, node, "vqmmc-supply",
 +	    &sc->vqmmc) != 0) {
 +		sc->vqmmc = NULL;
++		/* The Wi-Fi slot has none; only a broken lookup is news. */
++		if (OF_hasprop(node, "vqmmc-supply")) {
++			device_printf(dev, "no UHS-I: cannot get vqmmc-supply\n");
++		}
 +		return;
 +	}
 +	err = regulator_enable(sc->vqmmc);
@@ -147,6 +156,11 @@ index 5e073488a..d9f23cce7 100644
 +
 +	/* A UHS-I card starts at 3.3 V and moves to 1.8 V: it needs both. */
 +	if (!sc->vqmmc_180 || !sc->vqmmc_330 || OF_hasprop(node, "no-1-8-v")) {
++		/* Otherwise a UHS-I slot quietly stays at 3.3 V. */
++		device_printf(dev, "no UHS-I: vqmmc-supply 1.8 V %s, "
++		    "3.3 V %s%s\n", sc->vqmmc_180 ? "ok" : "unavailable",
++		    sc->vqmmc_330 ? "ok" : "unavailable",
++		    OF_hasprop(node, "no-1-8-v") ? ", no-1-8-v set" : "");
 +		return;
 +	}
 +	if (OF_hasprop(node, "sd-uhs-sdr50")) {
@@ -169,7 +183,7 @@ index 5e073488a..d9f23cce7 100644
  static int
  bcm2712_sdhci_attach(device_t dev)
  {
-@@ -155,7 +236,8 @@ bcm2712_sdhci_attach(device_t dev)
+@@ -155,7 +245,8 @@ bcm2712_sdhci_attach(device_t dev)
  	if (OF_hasprop(node, "pinctrl-0"))
  		(void)fdt_pinctrl_configure_by_name(dev, "default");
  
@@ -179,7 +193,7 @@ index 5e073488a..d9f23cce7 100644
  
  	return (sdhci_fdt_attach(dev));
  }
-@@ -177,16 +259,235 @@ bcm2712_sdhci_read_4(device_t dev, struct sdhci_slot *slot, bus_size_t off)
+@@ -177,16 +268,238 @@ bcm2712_sdhci_read_4(device_t dev, struct sdhci_slot *slot, bus_size_t off)
  		val |= (sc->base_mhz << SDHCI_CLOCK_BASE_SHIFT) &
  		    SDHCI_CLOCK_V3_BASE_MASK;
  	}
@@ -296,6 +310,7 @@ index 5e073488a..d9f23cce7 100644
 +	    SDHCI_CTRL2_S18_ENABLE) == 0) {
 +		/* The controller drops the bit if the switch did not take. */
 +		err = EAGAIN;
++		device_printf(dev, "1.8 V Signaling Enable did not stick\n");
 +	}
 +	bus_write_2(mem, SDHCI_CLOCK_CONTROL, clk);
 +	mtx_unlock(&slot->mtx);
@@ -310,6 +325,8 @@ index 5e073488a..d9f23cce7 100644
 +		state = bus_read_4(mem, SDHCI_PRESENT_STATE);
 +		if ((state & SDHCI_STATE_DAT_MASK) != SDHCI_STATE_DAT_MASK) {
 +			err = EIO;
++			device_printf(dev, "card still holds DAT[3:0] low after "
++			    "the 1.8 V switch (present state %#x)\n", state);
 +		}
 +	}
 +	return (err);
@@ -416,5 +433,5 @@ index 5e073488a..d9f23cce7 100644
  	DEVMETHOD_END
  };
 -- 
-2.43.0
+2.47.3
 

@@ -1,4 +1,4 @@
-From 7c8a5da2d2ed5c57bd6624b2fbb7a9f90069dace Mon Sep 17 00:00:00 2001
+From 0347c9c7d6e451cde70505d5c13e86b592b1d06b Mon Sep 17 00:00:00 2001
 From: probonopd <probonopd@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 13:07:01 +0000
 Subject: [PATCH 125/126] NextBSD: MMCCAM: switch SD cards to 1.8 V and UHS-I
@@ -34,15 +34,26 @@ CRC error asks for it.
 sdda, for a card at 1.8 V, picks the fastest of SDR104, DDR50, SDR50
 and SDR25 that both sides support (CMD6 group 1), sets the host timing
 and clock, and tunes. If tuning fails it tries the next slower mode.
+
+The probe read the host's 1.8 V capability from the host_caps of the
+CCB it was starting PROBE_RESET_BUS with. Nothing fills that field in,
+so the probe may never have asked for 1.8 V at all. It now takes the capability from the answer to
+XPT_MMC_GET_TRAN_SETTINGS. On the first Pi 5 test the card stayed at
+3.3 V with no message at all, and the probe logged only through
+CAM_DEBUG, which release kernels do not have. So a card left at 3.3 V
+on a 1.8 V host now says why, once per probe: the host has no 1.8 V,
+S18R was not sent, or the card did not answer S18A. A failed switch
+prints whether CMD11 or the host's voltage switch failed before the
+probe falls back to 3.3 V.
 ---
  sys/cam/cam_ccb.h        |   1 +
  sys/cam/mmc/mmc_da.c     | 215 ++++++++++++++++++++++-----
- sys/cam/mmc/mmc_xpt.c    | 107 +++++++++++---
+ sys/cam/mmc/mmc_xpt.c    | 139 +++++++++++++++---
  sys/dev/mmc/mmcreg.h     |   3 +
  sys/dev/sdhci/sdhci.c    | 303 +++++++++++++++++++++++++++++++++++++--
  sys/dev/sdhci/sdhci.h    |   2 +
  sys/dev/sdhci/sdhci_if.m |  20 +++
- 7 files changed, 590 insertions(+), 61 deletions(-)
+ 7 files changed, 620 insertions(+), 63 deletions(-)
 
 diff --git a/sys/cam/cam_ccb.h b/sys/cam/cam_ccb.h
 index 1f110686a..fe11d8955 100644
@@ -345,7 +356,7 @@ index 322141a72..768d91559 100644
  
  	cam_periph_unhold(periph);
 diff --git a/sys/cam/mmc/mmc_xpt.c b/sys/cam/mmc/mmc_xpt.c
-index eabc8f5c8..e1d4dc9b4 100644
+index eabc8f5c8..7b69fb405 100644
 --- a/sys/cam/mmc/mmc_xpt.c
 +++ b/sys/cam/mmc/mmc_xpt.c
 @@ -98,6 +98,8 @@ typedef enum {
@@ -389,7 +400,17 @@ index eabc8f5c8..e1d4dc9b4 100644
  		break;
  
  	case PROBE_GET_HOST_OCR:
-@@ -730,8 +741,10 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+@@ -631,9 +642,6 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+ 
+ 	case PROBE_RESET_BUS:
+ 	{
+-		uint32_t host_caps = cts->host_caps;
+-		if (host_caps & MMC_CAP_SIGNALING_180)
+-			softc->flags |= PROBE_FLAG_HOST_CAN_DO_18V;
+ 		uint32_t hv = mmc_highest_voltage(softc->host_ocr);
+ 		CAM_DEBUG(start_ccb->ccb_h.path, CAM_DEBUG_PROBE, ("resetting the bus\n"));
+ 		init_standard_ccb(start_ccb, XPT_MMC_SET_TRAN_SETTINGS);
+@@ -730,8 +738,10 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
  			 * XXX: Don't set CCS if no response to CMD8.
  			 */
  			uint32_t cmd_arg = MMC_OCR_CCS | mmcp->card_ocr; /* CCS + ocr */
@@ -401,7 +422,7 @@ index eabc8f5c8..e1d4dc9b4 100644
  			mmcio->cmd.arg = cmd_arg;
  			mmcio->cmd.flags = MMC_RSP_R3 | MMC_CMD_BCR;
  			softc->acmd41_count++;
-@@ -743,6 +756,28 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+@@ -743,6 +753,28 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
  		mmcio->stop.opcode = 0;
  		break;
  
@@ -430,7 +451,21 @@ index eabc8f5c8..e1d4dc9b4 100644
  	case PROBE_GET_CID: /* XXX move to mmc_da */
  		init_standard_ccb(start_ccb, XPT_MMC_IO);
  		mmcio->cmd.opcode = MMC_ALL_SEND_CID;
-@@ -1069,23 +1104,21 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+@@ -863,6 +895,13 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+ 		struct ccb_trans_settings_mmc *cts;
+ 		cts = &done_ccb->cts.proto_specific.mmc;
+ 		softc->host_ocr = cts->host_ocr;
++		/*
++		 * Taken from the answer here: the CCB that PROBE_RESET_BUS
++		 * starts with is a fresh one whose host_caps nobody filled in.
++		 */
++		if (cts->host_caps & MMC_CAP_SIGNALING_180) {
++			softc->flags |= PROBE_FLAG_HOST_CAN_DO_18V;
++		}
+ 		CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE, ("done with PROBE_GET_HOST_OCR (Got OCR=%x\n", softc->host_ocr));
+ 		PROBE_SET_ACTION(softc, PROBE_RESET_BUS);
+ 		break;
+@@ -1069,22 +1108,39 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
  				mmcp->card_features |= CARD_FEATURE_SDHC;
  			}
  
@@ -462,13 +497,30 @@ index eabc8f5c8..e1d4dc9b4 100644
 -					done_ccb->cts.proto_specific.mmc.ios.vccq = vccq_180;
 -					done_ccb->cts.proto_specific.mmc.ios_valid = MMC_VCCQ;
 -					xpt_action(done_ccb);
--				}
 +				    ("Card accepts 1.8V signaling, switching\n"));
 +				PROBE_SET_ACTION(softc, PROBE_VOLTAGE_SWITCH);
++			} else if ((mmcio->cmd.resp[0] & MMC_OCR_CARD_BUSY) &&
++			    (softc->flags & PROBE_FLAG_NO_18V) == 0) {
++				/*
++				 * Said once per probe, so that a card left at
++				 * 3.3 V on a UHS-I host shows which side
++				 * declined.
++				 */
++				if ((softc->flags & PROBE_FLAG_HOST_CAN_DO_18V) == 0) {
++					xpt_print(path, "1.8V signaling not "
++					    "offered: host lacks it\n");
++				} else if ((mmcio->cmd.arg & MMC_OCR_S18R) == 0) {
++					xpt_print(path, "1.8V signaling not "
++					    "requested (ACMD41 retry %d)\n",
++					    softc->acmd41_count);
++				} else {
++					xpt_print(path, "1.8V signaling "
++					    "declined by the card (OCR %08x)\n",
++					    mmcio->cmd.resp[0]);
+ 				}
  			}
  		} else {
- 			CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
-@@ -1096,6 +1129,44 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+@@ -1096,6 +1152,49 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
  
  		break;
  	}
@@ -499,9 +551,14 @@ index eabc8f5c8..e1d4dc9b4 100644
 +		 * the card off and initialize it again without asking for
 +		 * 1.8 V.  It then runs at 3.3 V, as it did before UHS-I.
 +		 */
-+		CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
-+		    ("1.8V switch failed in %s, retrying at 3.3V\n",
-+		    probe_action_text[softc->action]));
++		if (softc->action == PROBE_VOLTAGE_SWITCH) {
++			xpt_print(path, "1.8V switch failed: CMD11 error %d, "
++			    "retrying at 3.3V\n", done_ccb->mmcio.cmd.error);
++		} else {
++			xpt_print(path, "1.8V switch failed: host vccq switch "
++			    "status %#x, retrying at 3.3V\n",
++			    done_ccb->ccb_h.status & CAM_STATUS_MASK);
++		}
 +		softc->flags |= PROBE_FLAG_NO_18V;
 +		softc->flags &= ~PROBE_FLAG_ACMD_SENT;
 +		softc->acmd41_count = 0;
@@ -976,5 +1033,5 @@ index c2f852d1c..112ada4d3 100644
 +	struct sdhci_slot	*slot;
 +} DEFAULT null_switch_vccq;
 -- 
-2.43.0
+2.47.3
 
