@@ -1,0 +1,54 @@
+From ad3a6520833c648c175507d9a18b139dd816604a Mon Sep 17 00:00:00 2001
+From: pkgdemon <pkgdemonteam@gmail.com>
+Date: Sat, 12 Dec 2026 23:00:48 -0600
+Subject: [PATCH] NextBSD: Linuxulator: POSIX ACL attributes are not supported
+
+GNU sed -i under the Linuxulator on ZFS left every edited file at mode
+0600 (nextbsd/nextbsd#906). sed writes a new file with mode 0600 and
+copies the old file's permissions through libacl: it asks for the
+system.posix_acl_access attribute (not found), then sets one built from
+the old mode. On Linux, setting posix_acl_access also sets the mode, so
+libacl doesn't chmod. Here the Linuxulator mapped the name to an
+extended attribute in the system namespace, which ZFS stored without
+touching the mode, and reported success. A package script that runs
+sed -i on /etc/nsswitch.conf (libnss-mdns) made it unreadable to
+everyone but root, and name lookups failed for ordinary users.
+
+Answer system.posix_acl_access and system.posix_acl_default with
+EOPNOTSUPP, as Linux does on a filesystem without POSIX ACLs, for get,
+set, remove and the rest. libacl then falls back to fchmod() and the
+mode is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/compat/linux/linux_xattr.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/sys/compat/linux/linux_xattr.c b/sys/compat/linux/linux_xattr.c
+index 267cade..6e5bcb6 100644
+--- a/sys/compat/linux/linux_xattr.c
++++ b/sys/compat/linux/linux_xattr.c
+@@ -119,6 +119,20 @@ xattr_to_extattr(const char *uattrname, int *attrnamespace, char *attrname)
+ 		if (bcmp(uname, extattr_namespace_names[*attrnamespace],
+ 		    dot - uname + 1) == 0) {
+ 			dot++;
++			/*
++			 * POSIX ACLs travel as these two system attributes on
++			 * Linux, where setting posix_acl_access also sets the
++			 * file's mode. Here they would be stored as plain
++			 * extended attributes that change nothing, and a
++			 * program that copies a file's permissions as an ACL
++			 * (GNU sed -i, through libacl) would leave the copy at
++			 * mode 0600. Say what Linux says on a filesystem
++			 * without POSIX ACLs, so it falls back to fchmod().
++			 */
++			if (*attrnamespace == EXTATTR_NAMESPACE_SYSTEM &&
++			    (strcmp(dot, "posix_acl_access") == 0 ||
++			    strcmp(dot, "posix_acl_default") == 0))
++				return (ENOTSUP);
+ 			len = strlen(dot) + 1;
+ 			bcopy(dot, attrname, len);
+ 			return (0);
+-- 
+2.54.0 (Apple Git-157)
+
