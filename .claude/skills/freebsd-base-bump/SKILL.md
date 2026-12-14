@@ -101,7 +101,10 @@ drm-kmod.
    - an API patch whose gate no longer flips is dropped (example: at a 16.x
      base, nvpair.c's `>= 1600010` branch is the right one, so `0106` goes,
      and so does world `0002`);
-   - a new `FLIPS` gets a new API patch.
+   - a new `FLIPS` gets a new API patch;
+   - a backport already in the new base is dropped from `patches/` and
+     `series` (its header says which branch has it): at releng/15.2, `0127`
+     (Linuxulator epoll_pwait sigmask fix, 0143078248 there).
 4. **World** (nextbsd-freebsd-compat): the same rebase and audit over the
    whole tree; keep shared files identical to the kernel's patches.
 5. **Kexts**: rebuild all three kext repos on the new kernel SDK; for
