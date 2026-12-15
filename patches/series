@@ -117,3 +117,4 @@
 0124-NextBSD-Linuxulator-POSIX-ACL-attributes-are-not-sup.patch
 0125-NextBSD-MMCCAM-switch-SD-cards-to-1.8-V-and-UHS-I-mo.patch
 0126-NextBSD-bcm2712_sdhci-UHS-I-on-the-Pi-5-SD-slot.patch
+0127-linux-Fix-signal-mask-restoration-in-epoll_pwait.patch
