@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:42:50 +0100
+Subject: [PATCH 2/2] NextBSD: rp1_pwm: start the fan quietly at boot
+
+With no signal on its input the Pi 5 fan runs at full speed, and that is the
+state from power-up until a thermal controller starts, which on NextBSD is
+fand(8) from launchd. Start the pwm-fan's channel at its first cooling level
+right after the pin is muxed, so the boot is quiet; the controller takes over
+from there. A channel somebody already enabled is left alone.
+---
+ sys/arm/broadcom/bcm2835/rp1_pwm.c | 40 ++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/sys/arm/broadcom/bcm2835/rp1_pwm.c b/sys/arm/broadcom/bcm2835/rp1_pwm.c
+index a28cfee..6d727dd 100644
+--- a/sys/arm/broadcom/bcm2835/rp1_pwm.c
++++ b/sys/arm/broadcom/bcm2835/rp1_pwm.c
+@@ -340,6 +340,45 @@ rp1_pwm_probe(device_t dev)
+ 	return (BUS_PROBE_DEFAULT);
+ }
+ 
++/*
++ * The fan input has no signal at power-up, and that is full speed: loud
++ * until a thermal controller runs, which on NextBSD is fand(8) from launchd.
++ * Start the channel the device tree gives the pwm-fan at the fan's first
++ * cooling level, so the boot is quiet, and leave the rest to the controller.
++ * A channel somebody already enabled is left alone.
++ */
++static void
++rp1_pwm_start_fan(device_t dev)
++{
++	pcell_t pwms[4], levels[8];
++	phandle_t fan;
++	u_int channel, duty, period;
++	bool enabled;
++
++	fan = OF_finddevice("/cooling_fan");
++	if (fan == -1 || !ofw_bus_node_is_compatible(fan, "pwm-fan") ||
++	    !ofw_bus_node_status_okay(fan))
++		return;
++	if (OF_getencprop(fan, "pwms", pwms, sizeof(pwms)) != sizeof(pwms) ||
++	    OF_node_from_xref(pwms[0]) != ofw_bus_get_node(dev))
++		return;
++	if (OF_getencprop(fan, "cooling-levels", levels, sizeof(levels)) <
++	    (ssize_t)(2 * sizeof(pcell_t)))
++		return;
++
++	channel = pwms[1];
++	period = pwms[2];
++	/* The levels are out of 255, as in the vendor pwm-fan driver. */
++	duty = (uint64_t)period * levels[1] / 255;
++
++	if (rp1_pwm_channel_is_enabled(dev, channel, &enabled) != 0 || enabled)
++		return;
++	if (rp1_pwm_channel_set_flags(dev, channel, pwms[3]) != 0 ||
++	    rp1_pwm_channel_config(dev, channel, period, duty) != 0 ||
++	    rp1_pwm_channel_enable(dev, channel, true) != 0)
++		device_printf(dev, "could not start the fan\n");
++}
++
+ /*
+  * Advisory: a node with no pinctrl-0 is not an error (the 40-pin header
+  * blocks have none), and on a board whose firmware has already assigned the
+@@ -355,6 +394,7 @@ rp1_pwm_mux_pins(void *arg)
+ 	if (error != 0 && error != ENOENT)
+ 		device_printf(dev, "pinctrl \"default\" not applied: %d\n",
+ 		    error);
++	rp1_pwm_start_fan(dev);
+ }
+ 
+ static int
+-- 
+2.47.3
+

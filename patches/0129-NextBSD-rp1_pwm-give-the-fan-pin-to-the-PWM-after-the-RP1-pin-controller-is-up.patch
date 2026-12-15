@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:24:46 +0100
+Subject: [PATCH] NextBSD: rp1_pwm: give the fan pin to the PWM after the RP1
+ pin controller is up
+
+On a Pi 5 the Active Cooler stayed at full speed whatever duty was set: GPIO45
+read as a plain input at 25% and at 75%, the PWM output never reached the pin.
+rp1_pwm attaches before rp1_gpio (pwm@9c000 sorts before gpio@d0000), and
+fdt_pinctrl_configure_by_name() silently does nothing while no pin controller
+is registered, so the "default" pin state with function pwm1 was never applied.
+Apply it from a config intrhook, when every driver has attached, so the fan
+can follow a duty cycle.
+---
+ sys/arm/broadcom/bcm2835/rp1_pwm.c | 30 +++++++++++++++++++++++-------
+ 1 file changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/sys/arm/broadcom/bcm2835/rp1_pwm.c b/sys/arm/broadcom/bcm2835/rp1_pwm.c
+index 88669b4..a28cfee 100644
+--- a/sys/arm/broadcom/bcm2835/rp1_pwm.c
++++ b/sys/arm/broadcom/bcm2835/rp1_pwm.c
+@@ -340,6 +340,23 @@ rp1_pwm_probe(device_t dev)
+ 	return (BUS_PROBE_DEFAULT);
+ }
+ 
++/*
++ * Advisory: a node with no pinctrl-0 is not an error (the 40-pin header
++ * blocks have none), and on a board whose firmware has already assigned the
++ * function this is a no-op.
++ */
++static void
++rp1_pwm_mux_pins(void *arg)
++{
++	device_t dev = arg;
++	int error;
++
++	error = fdt_pinctrl_configure_by_name(dev, "default");
++	if (error != 0 && error != ENOENT)
++		device_printf(dev, "pinctrl \"default\" not applied: %d\n",
++		    error);
++}
++
+ static int
+ rp1_pwm_attach(device_t dev)
+ {
+@@ -388,14 +405,13 @@ rp1_pwm_attach(device_t dev)
+ 		device_printf(dev, "clock %ju Hz\n", (uintmax_t)sc->clk_freq);
+ 
+ 	/*
+-	 * Mux the pins this block drives. Advisory: a node with no pinctrl-0
+-	 * is not an error (the 40-pin header blocks have none), and on a board
+-	 * whose firmware has already assigned the function this is a no-op.
++	 * Mux the pins this block drives, once every driver has attached: this
++	 * block attaches before rp1_gpio(4) (pwm@9c000 sorts before
++	 * gpio@d0000), and fdt_pinctrl_configure() quietly does nothing while
++	 * the pin controller is not there yet, so the fan pin was never given
++	 * to the PWM and the fan stayed at full speed.
+ 	 */
+-	error = fdt_pinctrl_configure_by_name(dev, "default");
+-	if (error != 0 && error != ENOENT && bootverbose)
+-		device_printf(dev, "pinctrl \"default\" not applied: %d\n",
+-		    error);
++	config_intrhook_oneshot(rp1_pwm_mux_pins, dev);
+ 
+ 	node = ofw_bus_get_node(dev);
+ 	OF_device_register_xref(OF_xref_from_node(node), dev);
+-- 
+2.47.3
+
