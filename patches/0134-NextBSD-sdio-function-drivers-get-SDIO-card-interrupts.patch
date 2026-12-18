@@ -1,0 +1,663 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:04:32 +0100
+Subject: [PATCH] NextBSD: sdio: function drivers get SDIO card interrupts
+
+MMCCAM delivered no SDIO card interrupts, so a function driver had to poll
+its card: brcmfmac on the Raspberry Pi 5 (BCM43455) polls F2, which costs
+CPU while idle and adds up to a poll period to every received frame. A
+driver can now claim its function's card interrupt with sdio_claim_irq()
+and is called as soon as the card has work, as with Linux's
+sdio_claim_irq().
+
+sdio_if gains CLAIM_IRQ and RELEASE_IRQ. sdiob keeps a handler per
+function, sets the master and per-function bits in CCCR IEN, and arms the
+host's card interrupt through the new sdio_host interface, which the SIM's
+device implements. On an interrupt the host masks it and calls sdiob, which
+hands off to its own thread, because card I/O sleeps in CAM: there it reads
+CCCR INTx, calls the handlers of the pending functions and has the host
+unmask the interrupt again. The card interrupt is level-triggered, so a
+cause the handler leaves on the card raises it again.
+
+sdhci implements sdio_host for sdhci_fdt and thus the Pi 5's BCM2712
+controllers: it enables SDHCI_INT_CARD_INT in both enable registers, masks
+it when it fires (its status bit cannot be cleared), and keeps it across
+controller resets. Hosts without the methods return EOPNOTSUPP, so drivers
+keep polling there.
+
+sdiob now serializes card I/O with an sx lock. All I/O shares one CCB and
+cam_periph_runccb() sleeps with the periph lock dropped, so the interrupt
+thread and a driver's own threads could otherwise overwrite each other's
+request.
+---
+ sys/conf/files              |   1 +
+ sys/dev/sdhci/sdhci.c       |  83 +++++++++++++++
+ sys/dev/sdhci/sdhci.h       |  10 ++
+ sys/dev/sdhci/sdhci_fdt.c   |   9 ++
+ sys/dev/sdio/sdio_host_if.m |  58 ++++++++++
+ sys/dev/sdio/sdio_if.m      |  26 +++++
+ sys/dev/sdio/sdio_subr.c    |  15 +++
+ sys/dev/sdio/sdio_subr.h    |   3 +
+ sys/dev/sdio/sdiob.c        | 206 ++++++++++++++++++++++++++++++++++++
+ sys/modules/sdio/Makefile   |   4 +-
+ 10 files changed, 413 insertions(+), 2 deletions(-)
+ create mode 100644 sys/dev/sdio/sdio_host_if.m
+
+diff --git a/sys/conf/files b/sys/conf/files
+index 5276276e..f8f3170f 100644
+--- a/sys/conf/files
++++ b/sys/conf/files
+@@ -3112,6 +3112,7 @@ dev/sdhci/sdhci_if.m		optional sdhci
+ dev/sdhci/sdhci_acpi.c		optional sdhci acpi
+ dev/sdhci/sdhci_pci.c		optional sdhci pci
+ dev/sdio/sdio_if.m		optional mmccam
++dev/sdio/sdio_host_if.m		optional mmccam
+ dev/sdio/sdio_subr.c		optional mmccam
+ dev/sdio/sdiob.c		optional mmccam
+ dev/sff/sff_if.m		optional sff
+diff --git a/sys/dev/sdhci/sdhci.c b/sys/dev/sdhci/sdhci.c
+index 8a7da19d..f5584b12 100644
+--- a/sys/dev/sdhci/sdhci.c
++++ b/sys/dev/sdhci/sdhci.c
+@@ -125,6 +125,7 @@ static int sdhci_cam_get_possible_host_clock(const struct sdhci_slot *slot,
+ static void sdhci_cam_poll(struct cam_sim *sim);
+ static int sdhci_cam_request(struct sdhci_slot *slot, union ccb *ccb);
+ static int sdhci_cam_settran_settings(struct sdhci_slot *slot, union ccb *ccb);
++static void sdhci_set_card_intr(struct sdhci_slot *slot, bool on);
+ static int sdhci_cam_update_ios(struct sdhci_slot *slot);
+ static void sdhci_cam_settran_task(void *arg, int pending);
+ static int sdhci_cam_tune(struct sdhci_slot *slot, bool reset);
+@@ -401,6 +402,14 @@ sdhci_init(struct sdhci_slot *slot)
+ 	    !(slot->opt & SDHCI_NON_REMOVABLE)) {
+ 		slot->intmask |= SDHCI_INT_CARD_REMOVE | SDHCI_INT_CARD_INSERT;
+ 	}
++#ifdef MMCCAM
++	/*
++	 * The reset dropped an armed SDIO card interrupt; one that is masked
++	 * because its handling is still under way gets unmasked by its ack.
++	 */
++	if (slot->card_intr_armed)
++		slot->intmask |= SDHCI_INT_CARD_INT;
++#endif
+ 
+ 	WR4(slot, SDHCI_INT_ENABLE, slot->intmask);
+ 	WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask);
+@@ -2420,6 +2429,20 @@ sdhci_generic_intr(struct sdhci_slot *slot)
+ 		    (SDHCI_INT_CARD_INSERT | SDHCI_INT_CARD_REMOVE));
+ 		sdhci_handle_card_present_locked(slot, present);
+ 	}
++#ifdef MMCCAM
++	/*
++	 * An SDIO card holds its interrupt asserted until the function driver
++	 * clears the cause on the card, and the status bit cannot be written
++	 * clear: mask it until the handler is done, or it fires without end.
++	 * The handler only hands the work to a thread, as card I/O sleeps.
++	 */
++	if (intmask & SDHCI_INT_CARD_INT) {
++		sdhci_set_card_intr(slot, false);
++		if (slot->card_intr_handler != NULL)
++			slot->card_intr_handler(slot->card_intr_arg);
++		intmask &= ~SDHCI_INT_CARD_INT;
++	}
++#endif
+ 	/* Handle command interrupts. */
+ 	if (intmask & SDHCI_INT_CMD_MASK) {
+ 		WR4(slot, SDHCI_INT_STATUS, intmask & SDHCI_INT_CMD_MASK);
+@@ -2785,6 +2808,66 @@ sdhci_cam_poll(struct cam_sim *sim)
+ 	sdhci_generic_intr(cam_sim_softc(sim));
+ }
+ 
++/*
++ * Only the card interrupt enable bits change: the other enable bits may
++ * differ from slot->intmask while interrupts are being aggregated or the
++ * bus is being tuned.
++ */
++static void
++sdhci_set_card_intr(struct sdhci_slot *slot, bool on)
++{
++	uint32_t ena, sig;
++
++	SDHCI_ASSERT_LOCKED(slot);
++	slot->card_intr_armed = on;
++	ena = RD4(slot, SDHCI_INT_ENABLE);
++	sig = RD4(slot, SDHCI_SIGNAL_ENABLE);
++	if (on) {
++		slot->intmask |= SDHCI_INT_CARD_INT;
++		ena |= SDHCI_INT_CARD_INT;
++		sig |= SDHCI_INT_CARD_INT;
++	} else {
++		slot->intmask &= ~SDHCI_INT_CARD_INT;
++		ena &= ~SDHCI_INT_CARD_INT;
++		sig &= ~SDHCI_INT_CARD_INT;
++	}
++	WR4(slot, SDHCI_INT_ENABLE, ena);
++	WR4(slot, SDHCI_SIGNAL_ENABLE, sig);
++}
++
++/*
++ * The SDIO card interrupt of the slot behind sim calls handler, from the
++ * interrupt handler with the slot locked, and stays masked until
++ * sdhci_generic_ack_card_intr(). A NULL handler disarms it; the caller then
++ * has to wait for a handler call that may still be running.
++ */
++int
++sdhci_generic_setup_card_intr(device_t brdev __unused, struct cam_sim *sim,
++    void (*handler)(void *), void *arg)
++{
++	struct sdhci_slot *slot;
++
++	slot = cam_sim_softc(sim);
++	SDHCI_LOCK(slot);
++	slot->card_intr_handler = handler;
++	slot->card_intr_arg = arg;
++	sdhci_set_card_intr(slot, handler != NULL);
++	SDHCI_UNLOCK(slot);
++	return (0);
++}
++
++void
++sdhci_generic_ack_card_intr(device_t brdev __unused, struct cam_sim *sim)
++{
++	struct sdhci_slot *slot;
++
++	slot = cam_sim_softc(sim);
++	SDHCI_LOCK(slot);
++	if (slot->card_intr_handler != NULL)
++		sdhci_set_card_intr(slot, true);
++	SDHCI_UNLOCK(slot);
++}
++
+ static int
+ sdhci_cam_get_possible_host_clock(const struct sdhci_slot *slot,
+     int proposed_clock)
+diff --git a/sys/dev/sdhci/sdhci.h b/sys/dev/sdhci/sdhci.h
+index 05a09865..1fd8bd95 100644
+--- a/sys/dev/sdhci/sdhci.h
++++ b/sys/dev/sdhci/sdhci.h
+@@ -417,6 +417,10 @@ struct sdhci_slot {
+ 	u_char		card_present;	/* XXX Maybe derive this from elsewhere? */
+ 	struct task	settran_task;	/* Transfer settings that may sleep */
+ 	union ccb	*settran_ccb;	/* CCB settran_task completes */
++	/* SDIO card interrupt, see sdhci_generic_setup_card_intr(). */
++	void		(*card_intr_handler)(void *);
++	void		*card_intr_arg;
++	bool		card_intr_armed;
+ #endif
+ };
+ 
+@@ -446,6 +450,12 @@ uint32_t sdhci_generic_min_freq(device_t brdev, struct sdhci_slot *slot);
+ bool sdhci_generic_get_card_present(device_t brdev, struct sdhci_slot *slot);
+ void sdhci_generic_set_uhs_timing(device_t brdev, struct sdhci_slot *slot);
+ void sdhci_handle_card_present(struct sdhci_slot *slot, bool is_present);
++#ifdef MMCCAM
++struct cam_sim;
++int sdhci_generic_setup_card_intr(device_t brdev, struct cam_sim *sim,
++    void (*handler)(void *), void *arg);
++void sdhci_generic_ack_card_intr(device_t brdev, struct cam_sim *sim);
++#endif
+ 
+ #define	SDHCI_VERSION	2
+ 
+diff --git a/sys/dev/sdhci/sdhci_fdt.c b/sys/dev/sdhci/sdhci_fdt.c
+index 97532a0b..ff3647ce 100644
+--- a/sys/dev/sdhci/sdhci_fdt.c
++++ b/sys/dev/sdhci/sdhci_fdt.c
+@@ -64,6 +64,9 @@
+ 
+ #include "mmcbr_if.h"
+ #include "sdhci_if.h"
++#ifdef MMCCAM
++#include "sdio_host_if.h"
++#endif
+ 
+ #include "opt_mmccam.h"
+ 
+@@ -512,6 +515,12 @@ static device_method_t sdhci_fdt_methods[] = {
+ 	DEVMETHOD(sdhci_write_multi_4,	sdhci_fdt_write_multi_4),
+ 	DEVMETHOD(sdhci_set_clock,	sdhci_fdt_set_clock),
+ 
++#ifdef MMCCAM
++	/* sdio_host_if */
++	DEVMETHOD(sdio_host_setup_card_intr, sdhci_generic_setup_card_intr),
++	DEVMETHOD(sdio_host_ack_card_intr, sdhci_generic_ack_card_intr),
++#endif
++
+ 	DEVMETHOD_END
+ };
+ 
+diff --git a/sys/dev/sdio/sdio_host_if.m b/sys/dev/sdio/sdio_host_if.m
+new file mode 100644
+index 00000000..45e467e1
+--- /dev/null
++++ b/sys/dev/sdio/sdio_host_if.m
+@@ -0,0 +1,58 @@
++#-
++# Copyright (c) 2026 Simon Peter
++#
++# SPDX-License-Identifier: BSD-2-Clause
++#
++
++#include <sys/bus.h>
++
++#
++# What sdiob(4) needs from the host controller beyond CAM I/O: the SDIO
++# card interrupt. A host controller driver (the device of the CAM SIM)
++# implements it; sdiob calls it on that device.
++#
++
++INTERFACE sdio_host;
++
++HEADER {
++	struct cam_sim;
++	typedef void sdio_host_card_intr_t(void *);
++};
++
++CODE {
++	static int
++	null_setup_card_intr(device_t dev, struct cam_sim *sim,
++	    sdio_host_card_intr_t *handler, void *arg)
++	{
++
++		return (handler == NULL ? 0 : EOPNOTSUPP);
++	}
++
++	static void
++	null_ack_card_intr(device_t dev, struct cam_sim *sim)
++	{
++	}
++};
++
++#
++# Arm the card interrupt of the slot behind sim, or disarm it when handler
++# is NULL. The host masks the interrupt before each call of handler, which
++# comes from its interrupt handler and must not sleep; ack_card_intr
++# unmasks it. Hosts without card interrupt support return EOPNOTSUPP.
++#
++METHOD int setup_card_intr {
++	device_t dev;
++	struct cam_sim *sim;
++	sdio_host_card_intr_t *handler;
++	void *arg;
++} DEFAULT null_setup_card_intr;
++
++#
++# Unmask the card interrupt once the cause on the card has been dealt with.
++# The card interrupt is level-triggered: if the card still asserts it, the
++# handler is called again.
++#
++METHOD void ack_card_intr {
++	device_t dev;
++	struct cam_sim *sim;
++} DEFAULT null_ack_card_intr;
+diff --git a/sys/dev/sdio/sdio_if.m b/sys/dev/sdio/sdio_if.m
+index ecd31c62..511aff28 100644
+--- a/sys/dev/sdio/sdio_if.m
++++ b/sys/dev/sdio/sdio_if.m
+@@ -31,6 +31,10 @@
+ 
+ INTERFACE sdio;
+ 
++HEADER {
++	typedef void sdio_intr_t(void *);
++};
++
+ #
+ # READ DIRECT (1byte)
+ #
+@@ -75,4 +79,26 @@ METHOD int write_extended {
+ 	bool incaddr;
+ };
+ 
++#
++# CLAIM IRQ: call handler(arg) while function fn has its card interrupt
++# pending (CCCR INTx). It runs in a thread and may do card I/O. The card
++# interrupt is level-triggered: the handler has to clear the cause on the
++# card, or it is called again.
++#
++METHOD int claim_irq {
++	device_t dev;
++	uint8_t fn;
++	sdio_intr_t *handler;
++	void *arg;
++};
++
++#
++# RELEASE IRQ: undo claim_irq. On return the handler is not running and is
++# not called again, so it must not be called from the handler itself.
++#
++METHOD int release_irq {
++	device_t dev;
++	uint8_t fn;
++};
++
+ # end
+diff --git a/sys/dev/sdio/sdio_subr.c b/sys/dev/sdio/sdio_subr.c
+index f234eb8b..779050e2 100644
+--- a/sys/dev/sdio/sdio_subr.c
++++ b/sys/dev/sdio/sdio_subr.c
+@@ -225,3 +225,18 @@ sdio_f0_write_1(struct sdio_func *f, uint32_t addr, uint8_t val, int *err)
+ }
+ 
+ /* end */
++
++int
++sdio_claim_irq(struct sdio_func *f, void (*handler)(void *), void *arg)
++{
++
++	return (SDIO_CLAIM_IRQ(device_get_parent(f->dev), f->fn, handler,
++	    arg));
++}
++
++int
++sdio_release_irq(struct sdio_func *f)
++{
++
++	return (SDIO_RELEASE_IRQ(device_get_parent(f->dev), f->fn));
++}
+diff --git a/sys/dev/sdio/sdio_subr.h b/sys/dev/sdio/sdio_subr.h
+index 2d2ae9b0..353eb5cd 100644
+--- a/sys/dev/sdio/sdio_subr.h
++++ b/sys/dev/sdio/sdio_subr.h
+@@ -100,6 +100,9 @@ void sdio_write_4(struct sdio_func *, uint32_t, uint32_t, int *);
+ 
+ uint8_t sdio_f0_read_1(struct sdio_func *, uint32_t, int *);
+ void sdio_f0_write_1(struct sdio_func *, uint32_t, uint8_t, int *);
++
++int sdio_claim_irq(struct sdio_func *, void (*)(void *), void *);
++int sdio_release_irq(struct sdio_func *);
+ #endif /* _KERNEL */
+ 
+ #endif /* _SDIO_SUBR_H_ */
+diff --git a/sys/dev/sdio/sdiob.c b/sys/dev/sdio/sdiob.c
+index f1aa9e4c..448af5db 100644
+--- a/sys/dev/sdio/sdiob.c
++++ b/sys/dev/sdio/sdiob.c
+@@ -75,6 +75,8 @@
+ #include <sys/module.h>
+ #include <sys/mutex.h>
+ #include <sys/sbuf.h>
++#include <sys/sx.h>
++#include <sys/taskqueue.h>
+ 
+ #ifdef FDT
+ #include <dev/ofw/ofw_bus.h>
+@@ -97,6 +99,7 @@
+ #include <dev/sdio/sdio_subr.h>
+ 
+ #include "sdio_if.h"
++#include "sdio_host_if.h"
+ 
+ #ifdef DEBUG
+ #define	DPRINTF(...)		printf(__VA_ARGS__)
+@@ -121,6 +124,20 @@ struct sdiob_softc {
+ 	struct cam_periph		*periph;
+ 	union ccb			*ccb;
+ 	struct task			discover_task;
++	/*
++	 * Card I/O shares sc->ccb, and cam_periph_runccb() sleeps with the
++	 * periph lock dropped: with the card interrupt thread and a function
++	 * driver's own threads, I/O needs a lock that is held across it.
++	 */
++	struct sx			io_lock;
++
++	/* Card interrupt. */
++	struct mtx			intr_mtx;	/* intr_handler/arg */
++	sdio_intr_t			*intr_handler[8];
++	void				*intr_arg[8];
++	uint8_t				intr_ien;	/* CCCR IEN, io_lock */
++	struct taskqueue		*intr_tq;
++	struct task			intr_task;
+ 
+ 	/* Newbus side. */
+ 	device_t			dev;	/* Ourselves. */
+@@ -215,9 +232,11 @@ sdio_rw_direct(device_t dev, uint8_t fn, uint32_t addr, bool wr,
+ 	int error;
+ 
+ 	sc = device_get_softc(dev);
++	sx_xlock(&sc->io_lock);
+ 	cam_periph_lock(sc->periph);
+ 	error = sdiob_rw_direct_sc(sc, fn, addr, wr, val);
+ 	cam_periph_unlock(sc->periph);
++	sx_xunlock(&sc->io_lock);
+ 	return (error);
+ }
+ 
+@@ -449,9 +468,11 @@ sdiob_rw_extended(device_t dev, uint8_t fn, uint32_t addr, bool wr,
+ 	int error;
+ 
+ 	sc = device_get_softc(dev);
++	sx_xlock(&sc->io_lock);
+ 	cam_periph_lock(sc->periph);
+ 	error = sdiob_rw_extended_sc(sc, fn, addr, wr, size, buffer, incaddr);
+ 	cam_periph_unlock(sc->periph);
++	sx_xunlock(&sc->io_lock);
+ 	return (error);
+ }
+ 
+@@ -474,6 +495,176 @@ sdiob_write_extended(device_t dev, uint8_t fn, uint32_t addr, uint32_t size,
+ /* -------------------------------------------------------------------------- */
+ /* Bus interface, ivars handling. */
+ 
++/* -------------------------------------------------------------------------- */
++/*
++ * Card interrupt. The host controller masks it and calls sdiob_card_intr()
++ * from its interrupt handler; sdiob_intr_task() then finds out which
++ * functions interrupted (CCCR INTx), calls their handlers, which clear the
++ * cause on the card, and has the host unmask it again.
++ */
++
++static void
++sdiob_card_intr(void *arg)
++{
++	struct sdiob_softc *sc;
++
++	sc = arg;
++	taskqueue_enqueue(sc->intr_tq, &sc->intr_task);
++}
++
++static void
++sdiob_intr_task(void *arg, int pending __unused)
++{
++	static struct timeval lasterr;
++	static int curerr;
++	struct sdiob_softc *sc;
++	sdio_intr_t *handler;
++	void *harg;
++	uint8_t fn, pend, unhandled;
++	int error;
++
++	sc = arg;
++	sx_xlock(&sc->io_lock);
++	cam_periph_lock(sc->periph);
++	error = sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_INT_PENDING, false, &pend);
++	cam_periph_unlock(sc->periph);
++	sx_xunlock(&sc->io_lock);
++	if (error != 0)
++		pend = 0;
++
++	unhandled = 0;
++	for (fn = 1; fn < nitems(sc->intr_handler); fn++) {
++		if ((pend & (1 << fn)) == 0)
++			continue;
++		mtx_lock(&sc->intr_mtx);
++		handler = sc->intr_handler[fn];
++		harg = sc->intr_arg[fn];
++		mtx_unlock(&sc->intr_mtx);
++		if (handler != NULL)
++			handler(harg);
++		else
++			unhandled |= 1 << fn;
++	}
++	if ((error != 0 || unhandled != 0) && ppsratecheck(&lasterr, &curerr, 1))
++		device_printf(sc->dev, "card interrupt: %s %#04x\n",
++		    error != 0 ? "cannot read INTx, error" :
++		    "no handler for pending functions", error != 0 ? error :
++		    unhandled);
++
++	/*
++	 * Unmask even after an error: the interrupt is level-triggered, so a
++	 * cause that is still there comes back and is retried.
++	 */
++	SDIO_HOST_ACK_CARD_INTR(device_get_parent(sc->dev),
++	    xpt_path_sim(sc->periph->path));
++}
++
++/*
++ * Make the card's interrupt enables (CCCR IEN: master bit 0, function bits
++ * 1-7) and the host's card interrupt follow the claimed handlers.
++ */
++static int
++sdiob_intr_update(struct sdiob_softc *sc)
++{
++	device_t pdev;
++	struct cam_sim *sim;
++	uint8_t fn, ien, val;
++	int error;
++
++	sx_assert(&sc->io_lock, SA_XLOCKED);
++	pdev = device_get_parent(sc->dev);
++	sim = xpt_path_sim(sc->periph->path);
++
++	ien = 0;
++	mtx_lock(&sc->intr_mtx);
++	for (fn = 1; fn < nitems(sc->intr_handler); fn++)
++		if (sc->intr_handler[fn] != NULL)
++			ien |= 1 << fn;
++	mtx_unlock(&sc->intr_mtx);
++	if (ien != 0)
++		ien |= 1;
++	if (ien == sc->intr_ien)
++		return (0);
++
++	if (sc->intr_ien == 0) {
++		error = SDIO_HOST_SETUP_CARD_INTR(pdev, sim, sdiob_card_intr,
++		    sc);
++		if (error != 0)
++			return (error);
++	}
++	val = ien;
++	cam_periph_lock(sc->periph);
++	error = sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_INT_ENABLE, true, &val);
++	cam_periph_unlock(sc->periph);
++	if (error == 0)
++		sc->intr_ien = ien;
++	if (sc->intr_ien == 0)
++		(void)SDIO_HOST_SETUP_CARD_INTR(pdev, sim, NULL, NULL);
++	return (error);
++}
++
++static int
++sdiob_claim_irq(device_t dev, uint8_t fn, sdio_intr_t *handler, void *arg)
++{
++	struct sdiob_softc *sc;
++	int error;
++
++	sc = device_get_softc(dev);
++	if (fn < 1 || fn >= sc->cardinfo.num_funcs || handler == NULL)
++		return (EINVAL);
++
++	sx_xlock(&sc->io_lock);
++	mtx_lock(&sc->intr_mtx);
++	if (sc->intr_handler[fn] != NULL) {
++		mtx_unlock(&sc->intr_mtx);
++		sx_xunlock(&sc->io_lock);
++		return (EBUSY);
++	}
++	sc->intr_handler[fn] = handler;
++	sc->intr_arg[fn] = arg;
++	mtx_unlock(&sc->intr_mtx);
++	error = sdiob_intr_update(sc);
++	if (error != 0) {
++		mtx_lock(&sc->intr_mtx);
++		sc->intr_handler[fn] = NULL;
++		sc->intr_arg[fn] = NULL;
++		mtx_unlock(&sc->intr_mtx);
++	}
++	sx_xunlock(&sc->io_lock);
++	return (error);
++}
++
++static int
++sdiob_release_irq(device_t dev, uint8_t fn)
++{
++	struct sdiob_softc *sc;
++	int error;
++
++	sc = device_get_softc(dev);
++	if (fn < 1 || fn >= sc->cardinfo.num_funcs)
++		return (EINVAL);
++
++	sx_xlock(&sc->io_lock);
++	mtx_lock(&sc->intr_mtx);
++	if (sc->intr_handler[fn] == NULL) {
++		mtx_unlock(&sc->intr_mtx);
++		sx_xunlock(&sc->io_lock);
++		return (ENOENT);
++	}
++	sc->intr_handler[fn] = NULL;
++	sc->intr_arg[fn] = NULL;
++	mtx_unlock(&sc->intr_mtx);
++	error = sdiob_intr_update(sc);
++	sx_xunlock(&sc->io_lock);
++
++	/*
++	 * The task may have picked up the handler just before it was cleared.
++	 * Not under io_lock: the task takes it.
++	 */
++	taskqueue_drain(sc->intr_tq, &sc->intr_task);
++	return (error);
++}
++
+ static int
+ sdiob_read_ivar(device_t dev, device_t child, int which, uintptr_t *result)
+ {
+@@ -724,6 +915,8 @@ static device_method_t sdiob_methods[] = {
+ 	DEVMETHOD(sdio_write_direct,	sdiob_write_direct),
+ 	DEVMETHOD(sdio_read_extended,	sdiob_read_extended),
+ 	DEVMETHOD(sdio_write_extended,	sdiob_write_extended),
++	DEVMETHOD(sdio_claim_irq,	sdiob_claim_irq),
++	DEVMETHOD(sdio_release_irq,	sdiob_release_irq),
+ 
+ 	DEVMETHOD_END
+ };
+@@ -1091,6 +1284,16 @@ sdiobdiscover(void *context, int pending)
+ 	CAM_DEBUG(periph->path, CAM_DEBUG_TRACE, ("%s: num_func %d\n",
+ 	    __func__, sc->cardinfo.num_funcs));
+ 
++	/*
++	 * Its own thread, not taskqueue_thread: handlers do card I/O for as
++	 * long as the card has work, and SDIO functions are mostly network
++	 * interfaces.
++	 */
++	sc->intr_tq = taskqueue_create("sdiob_intr", M_WAITOK,
++	    taskqueue_thread_enqueue, &sc->intr_tq);
++	taskqueue_start_threads(&sc->intr_tq, 1, PI_NET, "%s%d intr",
++	    periph->periph_name, periph->unit_number);
++
+ 	/*
+ 	 * Now CAM portion of the driver has been initialized and
+ 	 * we know VID/PID of all the functions on the card.
+@@ -1130,6 +1333,9 @@ sdiobregister(struct cam_periph *periph, void *arg)
+ 	sc->sdio_state = SDIO_STATE_DEAD;
+ 	sc->nb_state = NB_STATE_DEAD;
+ 	TASK_INIT(&sc->discover_task, 0, sdiobdiscover, periph);
++	sx_init(&sc->io_lock, "sdiob io");
++	mtx_init(&sc->intr_mtx, "sdiob intr", NULL, MTX_DEF);
++	TASK_INIT(&sc->intr_task, 0, sdiob_intr_task, sc);
+ 
+ 	/* Refcount until we are setup.  Can't block. */
+ 	error = cam_periph_hold(periph, PRIBIO);
+diff --git a/sys/modules/sdio/Makefile b/sys/modules/sdio/Makefile
+index a6f10164..c8fe73f3 100644
+--- a/sys/modules/sdio/Makefile
++++ b/sys/modules/sdio/Makefile
+@@ -2,7 +2,7 @@
+ 
+ KMOD=	sdio
+ SRCS=	sdiob.c sdio_subr.c
+-SRCS+=	sdio_if.c
+-SRCS+=	device_if.h bus_if.h sdio_if.h opt_cam.h
++SRCS+=	sdio_if.c sdio_host_if.c
++SRCS+=	device_if.h bus_if.h sdio_if.h sdio_host_if.h opt_cam.h
+ 
+ .include <bsd.kmod.mk>
