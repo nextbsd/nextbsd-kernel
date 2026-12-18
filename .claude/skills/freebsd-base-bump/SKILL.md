@@ -37,7 +37,7 @@ compile some files twice (nvpair.c is kernel `0106` = world `0002`).
 | nextbsd-toolchain | `FREEBSD_BRANCH` in `.github/workflows/build-toolchain.yml` (bakes `/usr/src` and the `*-freebsdX.Y` triple into the image) |
 | nextbsd-kernel (this repo) | `FREEBSD_BRANCH` in `.github/workflows/build.yml`; `FBSD_VERSION` in `ci/prepare-src.sh`; `abi/ABI`; README's version section |
 | nextbsd-freebsd-compat (world) | `FREEBSD_BRANCH` and the `__FreeBSD_version` step in `.github/workflows/build.yml`; `patches/series` |
-| nextbsd-kernel-extensions, -graphics, -nvidia | rebuild against the new kernel SDK; graphics: `DRM_KMOD_REF` (the drm-kmod branch matching the base) and `graphics/drm-kmod-patches/`. Note: graphics' `FREEBSD_BRANCH` still reads `releng/15.0`; check what it is used for before trusting it |
+| nextbsd-kernel-extensions, -graphics, -audio, -nvidia | rebuild against the new kernel SDK; graphics: `DRM_KMOD_REF` (the drm-kmod branch matching the base) and `graphics/drm-kmod-patches/`. Note: graphics' `FREEBSD_BRANCH` still reads `releng/15.0`; check what it is used for before trusting it |
 | nextbsd-contrib | `build-contrib.sh`: the `case "$SYS_MAJOR"` map from NextBSD major to the triple's FreeBSD release (`27) OSMAJOR=15; OSMINOR=1`). An unmapped major fails on purpose |
 | nextbsd-pkg | the `NextBSD:<major>:<arch>` ABI it stamps (only if the NextBSD major changes; see below). Nothing to change for `SystemVersion.plist`'s `FreeBSDRelease` (`sw_vers -freebsdRelease`, nextbsd/nextbsd#793): `scripts/build.sh` reads it from the compat world's `bin/freebsd-version`, so it follows the world's `FREEBSD_BRANCH` in the same build, and `install-test.sh` fails if they differ. Check that the new packages say the new release; Server's jails take it as their target base |
 
@@ -101,10 +101,16 @@ drm-kmod.
    - an API patch whose gate no longer flips is dropped (example: at a 16.x
      base, nvpair.c's `>= 1600010` branch is the right one, so `0106` goes,
      and so does world `0002`);
-   - a new `FLIPS` gets a new API patch.
+   - a new `FLIPS` gets a new API patch;
+   - a backport already in the new base is dropped from `patches/` and
+     `series` (its header says which branch has it): at releng/15.2, `0127`
+     (Linuxulator epoll_pwait sigmask fix, 0143078248 there).
 4. **World** (nextbsd-freebsd-compat): the same rebase and audit over the
    whole tree; keep shared files identical to the kernel's patches.
-5. **Kexts**: rebuild all three kext repos on the new kernel SDK; for
+5. **Kexts**: rebuild all four kext repos on the new kernel SDK:
+   nextbsd-kernel-extensions, -graphics and -audio (the kernel's chain run
+   dispatches these three), then -nvidia by hand once graphics has
+   published. A kernel merge to main dispatches none of them. For
    graphics, move `DRM_KMOD_REF` to the drm-kmod branch for the base, rebase
    `graphics/drm-kmod-patches/`, and redo its audit table.
 6. **Userland, contrib, pkg, images**: rebuild in that order. The user starts

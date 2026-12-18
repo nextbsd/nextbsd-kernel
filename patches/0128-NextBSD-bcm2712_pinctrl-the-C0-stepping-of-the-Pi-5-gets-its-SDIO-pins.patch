@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:30:28 +0100
+Subject: [PATCH] NextBSD: bcm2712_pinctrl: the C0 stepping of the Pi 5 gets
+ its SDIO pins
+
+The first Pi 5s (BCM2712 C0, "brcm,bcm2712-pinctrl") had no pin
+controller driver, only the D0 stepping of the Pi 500 did. The firmware
+leaves the Wi-Fi SDIO pins (gpio30-35) as plain GPIOs without pulls, so
+mmc@1100000 found no card and brcmfmac never attached; on the same board
+the Bluetooth UART got no answer to HCI_Reset. Measured on a Pi 5 Rev
+1.0: gpio31-35 read 0 with no pull-up, where the Pi 500 reads 1.
+
+Add the C0 table (pins 0-35, register layout as in Raspberry Pi's Linux
+driver: mux registers 0x00-0x10, pull registers 0x1c-0x24) and select the
+table and the required register window by compatible string.
+---
+ sys/arm/broadcom/bcm2835/bcm2712_pinctrl.c | 105 +++++++++++++++++++--
+ 1 file changed, 99 insertions(+), 6 deletions(-)
+
+diff --git a/sys/arm/broadcom/bcm2835/bcm2712_pinctrl.c b/sys/arm/broadcom/bcm2835/bcm2712_pinctrl.c
+index acd40ab..4ed4fd4 100644
+--- a/sys/arm/broadcom/bcm2835/bcm2712_pinctrl.c
++++ b/sys/arm/broadcom/bcm2835/bcm2712_pinctrl.c
+@@ -19,9 +19,10 @@
+ /*
+  * Pin multiplexing for the BCM2712's main GPIO pins (pinctrl@7d504100,
+  * "brcm,bcm2712d0-pinctrl", the D0 stepping in the Pi 500/500+ and later
+- * Pi 5s). The pins themselves are driven by brcmstb_gpio(4) through
+- * gpio@7d508500; this block only chooses what each pin is connected to
+- * and its pull.
++ * Pi 5s, and "brcm,bcm2712-pinctrl", the C0 stepping of the first Pi 5s,
++ * whose registers sit elsewhere). The pins themselves are driven by
++ * brcmstb_gpio(4) through gpio@7d508500; this block only chooses what each
++ * pin is connected to and its pull.
+  *
+  * The firmware leaves the Wi-Fi SDIO pins (gpio30-35, "sd2") and the
+  * Bluetooth UART (gpio24-27, "uart0") unmuxed, so the SD controller at
+@@ -133,6 +134,95 @@ static const struct bcm2712_pin bcm2712_d0_pins[BCM2712_NPINS] = {
+ 	PIN(35, 3, 3, 6, 2, "sd2", "vc_spi3", "vc_i2c5"),
+ };
+ 
++/* C0 stepping (first Pi 5s), same pins, other registers (0x00-0x24). */
++static const struct bcm2712_pin bcm2712_c0_pins[BCM2712_NPINS] = {
++	PIN(0, 0, 0, 7, 7, "bsc_m3", "vc_i2c0", "gpclk0", "enet0", "vc_pwm1",
++	    "vc_spi0", "ir_in"),
++	PIN(1, 0, 1, 7, 8, "bsc_m3", "vc_i2c0", "gpclk1", "enet0", "vc_pwm1",
++	    "sr_edm_sense", "vc_spi0", "vc_uart3"),
++	PIN(2, 0, 2, 7, 9, "pdm", "i2s_in", "gpclk2", "vc_spi4", "pkt",
++	    "vc_spi0", "vc_uart3"),
++	PIN(3, 0, 3, 7, 10, "pdm", "i2s_in", "vc_spi4", "pkt", "vc_spi0",
++	    "vc_uart3"),
++	PIN(4, 0, 4, 7, 11, "pdm", "i2s_in", "arm_jtag", "vc_spi4", "pkt",
++	    "vc_spi0", "vc_uart3"),
++	PIN(5, 0, 5, 7, 12, "pdm", "vc_i2c3", "arm_jtag", "sd_card_e",
++	    "vc_spi4", "pkt", "vc_pcm", "vc_i2c5"),
++	PIN(6, 0, 6, 7, 13, "pdm", "vc_i2c3", "arm_jtag", "sd_card_e",
++	    "vc_spi4", "pkt", "vc_pcm", "vc_i2c5"),
++	PIN(7, 0, 7, 7, 14, "i2s_out", "spdif_out", "arm_jtag", "sd_card_e",
++	    "vc_i2c3", "enet0_rgmii", "vc_pcm", "vc_spi4"),
++	PIN(8, 1, 0, 8, 0, "i2s_out", "aud_fs_clk0", "arm_jtag", "sd_card_e",
++	    "vc_i2c3", "enet0_mii", "vc_pcm", "vc_spi4"),
++	PIN(9, 1, 1, 8, 1, "i2s_out", "aud_fs_clk0", "arm_jtag", "sd_card_e",
++	    "enet0_mii", "sd_card_c", "vc_spi4"),
++	PIN(10, 1, 2, 8, 2, "bsc_m3", "mtsif_alt1", "i2s_in", "i2s_out",
++	    "vc_spi5", "enet0_mii", "sd_card_c", "vc_spi4"),
++	PIN(11, 1, 3, 8, 3, "bsc_m3", "mtsif_alt1", "i2s_in", "i2s_out",
++	    "vc_spi5", "enet0_mii", "sd_card_c", "vc_spi4"),
++	PIN(12, 1, 4, 8, 4, "spi_s", "mtsif_alt1", "i2s_in", "i2s_out",
++	    "vc_spi5", "vc_i2csl", "sd0", "sd_card_d"),
++	PIN(13, 1, 5, 8, 5, "spi_s", "mtsif_alt1", "i2s_out", "usb_vbus",
++	    "vc_spi5", "vc_i2csl", "sd0", "sd_card_d"),
++	PIN(14, 1, 6, 8, 6, "spi_s", "vc_i2csl", "enet0_rgmii", "arm_jtag",
++	    "vc_spi5", "vc_pwm0", "vc_i2c4", "sd_card_d"),
++	PIN(15, 1, 7, 8, 7, "spi_s", "vc_i2csl", "vc_spi3", "arm_jtag",
++	    "vc_pwm0", "vc_i2c4", "gpclk0"),
++	PIN(16, 2, 0, 8, 8, "sd_card_b", "i2s_out", "vc_spi3", "i2s_in", "sd0",
++	    "enet0_rgmii", "gpclk1"),
++	PIN(17, 2, 1, 8, 9, "sd_card_b", "i2s_out", "vc_spi3", "i2s_in",
++	    "ext_sc_clk", "sd0", "enet0_rgmii", "gpclk2"),
++	PIN(18, 2, 2, 8, 10, "sd_card_b", "i2s_out", "vc_spi3", "i2s_in",
++	    "sd0", "enet0_rgmii", "vc_pwm1"),
++	PIN(19, 2, 3, 8, 11, "sd_card_b", "usb_pwr", "vc_spi3", "pkt",
++	    "spdif_out", "sd0", "ir_in", "vc_pwm1"),
++	PIN(20, 2, 4, 8, 12, "sd_card_b", "uui", "vc_uart0", "arm_jtag",
++	    "uart2", "usb_pwr", "vc_pcm", "vc_uart4"),
++	PIN(21, 2, 5, 8, 13, "usb_pwr", "uui", "vc_uart0", "arm_jtag", "uart2",
++	    "sd_card_b", "vc_pcm", "vc_uart4"),
++	PIN(22, 2, 6, 8, 14, "usb_pwr", "enet0", "vc_uart0", "mtsif", "uart2",
++	    "usb_vbus", "vc_pcm", "vc_i2c5"),
++	PIN(23, 2, 7, 9, 0, "usb_vbus", "enet0", "vc_uart0", "mtsif", "uart2",
++	    "i2s_out", "vc_pcm", "vc_i2c5"),
++	PIN(24, 3, 0, 9, 1, "mtsif", "pkt", "uart0", "enet0_rgmii",
++	    "enet0_rgmii", "vc_i2c4", "vc_uart3"),
++	PIN(25, 3, 1, 9, 2, "mtsif", "pkt", "sc0", "uart0", "enet0_rgmii",
++	    "enet0_rgmii", "vc_i2c4", "vc_uart3"),
++	PIN(26, 3, 2, 9, 3, "mtsif", "pkt", "sc0", "uart0", "enet0_rgmii",
++	    "vc_uart4", "vc_spi5"),
++	PIN(27, 3, 3, 9, 4, "mtsif", "pkt", "sc0", "uart0", "enet0_rgmii",
++	    "vc_uart4", "vc_spi5"),
++	PIN(28, 3, 4, 9, 5, "mtsif", "pkt", "sc0", "enet0_rgmii", "vc_uart4",
++	    "vc_spi5"),
++	PIN(29, 3, 5, 9, 6, "mtsif", "pkt", "sc0", "enet0_rgmii", "vc_uart4",
++	    "vc_spi5"),
++	PIN(30, 3, 6, 9, 7, "mtsif", "pkt", "sc0", "sd2", "enet0_rgmii",
++	    "gpclk0", "vc_pwm0"),
++	PIN(31, 3, 7, 9, 8, "mtsif", "pkt", "sc0", "sd2", "enet0_rgmii",
++	    "vc_spi3", "vc_pwm0"),
++	PIN(32, 4, 0, 9, 9, "mtsif", "pkt", "sc0", "sd2", "enet0_rgmii",
++	    "vc_spi3", "vc_uart3"),
++	PIN(33, 4, 1, 9, 10, "mtsif", "pkt", "sd2", "enet0_rgmii", "vc_spi3",
++	    "vc_uart3"),
++	PIN(34, 4, 2, 9, 11, "mtsif", "pkt", "ext_sc_clk", "sd2",
++	    "enet0_rgmii", "vc_spi3", "vc_i2c5"),
++	PIN(35, 4, 3, 9, 12, "mtsif", "pkt", "sd2", "enet0_rgmii", "vc_spi3",
++	    "vc_i2c5"),
++};
++
++struct bcm2712_chip {
++	const struct bcm2712_pin *pins;
++	bus_size_t		regsize;	/* highest register used + 4 */
++};
++
++static const struct bcm2712_chip bcm2712_d0_chip = {
++	bcm2712_d0_pins, 0x18 + 4
++};
++
++static const struct bcm2712_chip bcm2712_c0_chip = {
++	bcm2712_c0_pins, 0x24 + 4
++};
++
+ struct bcm2712_pinctrl_softc {
+ 	device_t		dev;
+ 	struct resource		*res;
+@@ -141,7 +231,8 @@ struct bcm2712_pinctrl_softc {
+ };
+ 
+ static struct ofw_compat_data compat_data[] = {
+-	{ "brcm,bcm2712d0-pinctrl",	(uintptr_t)bcm2712_d0_pins },
++	{ "brcm,bcm2712d0-pinctrl",	(uintptr_t)&bcm2712_d0_chip },
++	{ "brcm,bcm2712-pinctrl",	(uintptr_t)&bcm2712_c0_chip },
+ 	{ NULL,				0 }
+ };
+ 
+@@ -288,11 +379,13 @@ static int
+ bcm2712_pinctrl_attach(device_t dev)
+ {
+ 	struct bcm2712_pinctrl_softc *sc = device_get_softc(dev);
++	const struct bcm2712_chip *chip;
+ 	int rid;
+ 
+ 	sc->dev = dev;
+-	sc->pins = (const struct bcm2712_pin *)
++	chip = (const struct bcm2712_chip *)
+ 	    ofw_bus_search_compatible(dev, compat_data)->ocd_data;
++	sc->pins = chip->pins;
+ 
+ 	rid = 0;
+ 	sc->res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid, RF_ACTIVE);
+@@ -300,7 +393,7 @@ bcm2712_pinctrl_attach(device_t dev)
+ 		device_printf(dev, "cannot map registers\n");
+ 		return (ENXIO);
+ 	}
+-	if (rman_get_size(sc->res) < 0x18 + 4) {
++	if (rman_get_size(sc->res) < chip->regsize) {
+ 		device_printf(dev, "register window too small\n");
+ 		bus_release_resource(dev, SYS_RES_MEMORY, rid, sc->res);
+ 		return (ENXIO);
+-- 
+2.47.3
+
