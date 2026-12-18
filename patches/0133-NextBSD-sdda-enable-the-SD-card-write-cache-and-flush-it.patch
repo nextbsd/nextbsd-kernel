@@ -1,0 +1,575 @@
+From b6ce85d943f1186c4d2557d67cacb3880221c656 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:07:03 +0000
+Subject: [PATCH] NextBSD: sdda: enable the SD card write cache and flush it
+
+SD 6.0 cards can have a volatile write cache, which the card turns off
+at every power up. A2 cards need it for their rated random write
+performance. sdda never turned it on, so those cards wrote slowly
+(nextbsd/nextbsd#921). sdda also had no working BIO_FLUSH: the case
+in sddastart() sent an unconfigured CCB. GEOM never sent one, because
+the disk did not claim DISKFLAG_CANFLUSHCACHE.
+
+If the SCR says the card has CMD48/CMD49, read the extension General
+Information block, find the performance enhancement extension, and,
+if the card has a cache, turn it on, poll busy and read the bit back.
+The disk then claims DISKFLAG_CANFLUSHCACHE.
+
+BIO_FLUSH writes the flush bit, polls CMD13 and reads the bit back
+until the card clears it (one second at most). This runs from
+taskqueue_thread, because sddastart() must not sleep. Requests queued
+behind the flush wait until it ends. A flush with nothing written
+since the last one completes at once. A shutdown_post_sync handler
+flushes too, before host drivers can power the card off. The
+kern.cam.sdda.sd_cache tunable (default 1) leaves the cache off.
+
+Command queueing is not used: sdhci(4) has no CQ support and the SIM
+has one opening. sdda prints a line when a card offers it.
+---
+ sys/cam/mmc/mmc_da.c | 404 ++++++++++++++++++++++++++++++++++++++++++-
+ sys/dev/mmc/mmcreg.h |  37 ++++
+ 2 files changed, 435 insertions(+), 6 deletions(-)
+
+diff --git a/sys/cam/mmc/mmc_da.c b/sys/cam/mmc/mmc_da.c
+index 322141a72..c557dffb0 100644
+--- a/sys/cam/mmc/mmc_da.c
++++ b/sys/cam/mmc/mmc_da.c
+@@ -147,6 +147,14 @@ struct sdda_softc {
+ 	off_t enh_size;		/* ... and size [bytes] */
+ 	int log_count;
+ 	struct timeval log_time;
++	/* SD performance enhancement extension (SD 6.0 cache) */
++	bool	cache_enabled;
++	uint8_t	perf_fno;
++	uint8_t	perf_page;
++	uint16_t perf_off;
++	struct bio *flush_bp;	/* BIO_FLUSH owned by flush_task */
++	struct task flush_task;
++	uint8_t	ext_reg[SD_EXTR_DATA_LEN];
+ };
+ 
+ static const char *mmc_errmsg[] =
+@@ -183,6 +191,10 @@ static void sdda_start_init_task(void *context, int pending);
+ static void sdda_process_mmc_partitions(struct cam_periph *periph, union ccb *start_ccb);
+ static uint32_t sdda_get_host_caps(struct cam_periph *periph, union ccb *ccb);
+ static int mmc_select_card(struct cam_periph *periph, union ccb *ccb, uint32_t rca);
++static void sdda_sd_init_cache(struct cam_periph *periph, union ccb *ccb);
++static int sdda_flush_cache(struct cam_periph *periph, union ccb *ccb);
++static void sdda_flush_task(void *context, int pending);
++static void sddashutdown(void *arg, int howto);
+ static inline uint32_t mmc_get_sector_size(struct cam_periph *periph) {return MMC_SECTOR_SIZE;}
+ 
+ static SYSCTL_NODE(_kern_cam, OID_AUTO, sdda, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+@@ -192,6 +204,21 @@ static int sdda_mmcsd_compat = 1;
+ SYSCTL_INT(_kern_cam_sdda, OID_AUTO, mmcsd_compat, CTLFLAG_RDTUN,
+     &sdda_mmcsd_compat, 1, "Enable creation of mmcsd aliases.");
+ 
++static int sdda_sd_cache = 1;
++SYSCTL_INT(_kern_cam_sdda, OID_AUTO, sd_cache, CTLFLAG_RDTUN,
++    &sdda_sd_cache, 1, "Enable the write cache of SD cards that have one.");
++
++/*
++ * The SD specification allows up to one second for a cache enable or
++ * flush to complete; give the same time to every extension register access.
++ */
++#define	SDDA_EXTR_TIMEOUT_MS	1000
++
++/* R1 bits that mean the previous command failed */
++#define	SDDA_R1_ERRORS	(R1_OUT_OF_RANGE | R1_ADDRESS_ERROR |		\
++	R1_BLOCK_LEN_ERROR | R1_WP_VIOLATION | R1_COM_CRC_ERROR |	\
++	R1_ILLEGAL_COMMAND | R1_CARD_ECC_FAILED | R1_CC_ERROR | R1_ERROR)
++
+ /* TODO: actually issue GET_TRAN_SETTINGS to get R/O status */
+ static inline bool sdda_get_read_only(struct cam_periph *periph, union ccb *start_ccb)
+ {
+@@ -572,6 +599,16 @@ sddainit(void)
+ 		printf("sdda: Failed to attach master async callback "
+ 		       "due to status 0x%x!\n", status);
+ 	}
++
++	/*
++	 * Cards with an enabled cache lose what it holds when power goes
++	 * away, and hosts may power cycle the card in their own shutdown
++	 * method, so flush while the CAM stack still runs normally.
++	 */
++	if (EVENTHANDLER_REGISTER(shutdown_post_sync, sddashutdown,
++	    NULL, SHUTDOWN_PRI_DEFAULT) == NULL) {
++		printf("sdda: shutdown event registration failed!\n");
++	}
+ }
+ 
+ /*
+@@ -776,6 +813,7 @@ sddaregister(struct cam_periph *periph, void *arg)
+ 	}
+ 	periph->softc = softc;
+ 	softc->periph = periph;
++	TASK_INIT(&softc->flush_task, 0, sdda_flush_task, periph);
+ 
+ 	xpt_schedule(periph, CAM_PRIORITY_XPT);
+ 	TASK_INIT(&softc->start_init_task, 0, sdda_start_init_task, periph);
+@@ -910,6 +948,7 @@ mmc_app_decode_scr(uint32_t *raw_scr, struct mmc_scr *scr)
+ 	}
+ 	scr->sda_vsn = mmc_get_bits(raw_scr, 64, 56, 4);
+ 	scr->bus_widths = mmc_get_bits(raw_scr, 64, 48, 4);
++	scr->cmd_support = mmc_get_bits(raw_scr, 64, 32, 4);
+ }
+ 
+ static inline void
+@@ -1071,6 +1110,328 @@ mmc_set_timing(struct cam_periph *periph,
+ 	return (err);
+ }
+ 
++/*
++ * Access one SD extension register block with CMD48/CMD49.  The data always
++ * travels in a 512-byte block, with the register bytes at its start.
++ */
++static int
++sdda_rw_ext_reg(struct cam_periph *periph, union ccb *ccb, bool write,
++    uint8_t fno, uint8_t page, uint16_t off, uint16_t len)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	struct mmc_data d;
++	int err;
++
++	memset(&d, 0, sizeof(d));
++	d.data = softc->ext_reg;
++	d.len = SD_EXTR_DATA_LEN;
++	d.flags = write ? MMC_DATA_WRITE : MMC_DATA_READ;
++	if (!write) {
++		memset(softc->ext_reg, 0, sizeof(softc->ext_reg));
++	}
++
++	cam_fill_mmcio(&ccb->mmcio,
++		       /*retries*/ 0,
++		       /*cbfcnp*/ NULL,
++		       /*flags*/ write ? CAM_DIR_OUT : CAM_DIR_IN,
++		       /*mmc_opcode*/ write ? SD_WRITE_EXTR_SINGLE :
++		           SD_READ_EXTR_SINGLE,
++		       /*mmc_arg*/ SD_EXTR_ARG(fno, page, off, len),
++		       /*mmc_flags*/ MMC_RSP_R1 | MMC_CMD_ADTC,
++		       /*mmc_data*/ &d,
++		       /*timeout*/ SDDA_EXTR_TIMEOUT_MS);
++
++	cam_periph_runccb(ccb, sddaerror, CAM_FLAG_NONE, /*sense_flags*/0, NULL);
++	err = mmc_handle_reply(ccb);
++	if (err != MMC_ERR_NONE ||
++	    (ccb->mmcio.cmd.resp[0] & SDDA_R1_ERRORS) != 0) {
++		return (EIO);
++	}
++	return (0);
++}
++
++static int
++sdda_read_ext_reg(struct cam_periph *periph, union ccb *ccb, uint8_t fno,
++    uint8_t page, uint16_t off, uint16_t len)
++{
++
++	return (sdda_rw_ext_reg(periph, ccb, false, fno, page, off, len));
++}
++
++static int
++sdda_write_ext_reg(struct cam_periph *periph, union ccb *ccb, uint8_t fno,
++    uint8_t page, uint16_t off, uint8_t value)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++
++	memset(softc->ext_reg, 0, sizeof(softc->ext_reg));
++	softc->ext_reg[0] = value;
++	return (sdda_rw_ext_reg(periph, ccb, true, fno, page, off, 1));
++}
++
++/*
++ * The card holds DAT0 busy after CMD49 while it applies the write, and a
++ * cache flush can take much longer than the data transfer.  Poll CMD13
++ * instead of trusting the host to have waited for the end of busy.
++ */
++static int
++sdda_wait_ready(struct cam_periph *periph, union ccb *ccb, int deadline)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	uint32_t status;
++
++	for (;;) {
++		cam_fill_mmcio(&ccb->mmcio,
++			       /*retries*/ 0,
++			       /*cbfcnp*/ NULL,
++			       /*flags*/ CAM_DIR_NONE,
++			       /*mmc_opcode*/ MMC_SEND_STATUS,
++			       /*mmc_arg*/ get_rca(periph) << 16,
++			       /*mmc_flags*/ MMC_RSP_R1 | MMC_CMD_AC,
++			       /*mmc_data*/ NULL,
++			       /*timeout*/ 0);
++		cam_periph_runccb(ccb, sddaerror, CAM_FLAG_NONE,
++		    /*sense_flags*/0, NULL);
++		if (mmc_handle_reply(ccb) != MMC_ERR_NONE) {
++			return (EIO);
++		}
++		status = ccb->mmcio.cmd.resp[0];
++		if ((status & SDDA_R1_ERRORS) != 0) {
++			return (EIO);
++		}
++		if ((status & R1_READY_FOR_DATA) != 0 &&
++		    R1_CURRENT_STATE(status) == R1_STATE_TRAN) {
++			return (0);
++		}
++		if (ticks - deadline >= 0) {
++			return (ETIMEDOUT);
++		}
++		/* Nothing wakes this channel; it only paces the polling */
++		cam_periph_sleep(periph, &softc->perf_off, PRIBIO, "sddabsy", 1);
++	}
++}
++
++static int
++sdda_extr_deadline(void)
++{
++
++	return (ticks + howmany(SDDA_EXTR_TIMEOUT_MS * hz, 1000) + 1);
++}
++
++/*
++ * SD 6.0 cards may have a volatile write cache, off after every power up.
++ * Find the performance enhancement extension through the General
++ * Information block and turn the cache on if the card has one.
++ */
++static void
++sdda_sd_init_cache(struct cam_periph *periph, union ccb *ccb)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	uint8_t *buf = softc->ext_reg;
++	uint32_t addr;
++	u_int cmdq, i, len, next, num_ext, off;
++	bool found;
++
++	if ((softc->scr.cmd_support & SD_SCR_CMD48_SUPPORT) == 0) {
++		return;
++	}
++	if (sdda_read_ext_reg(periph, ccb, 0, 0, 0, SD_EXTR_DATA_LEN) != 0) {
++		return;
++	}
++	/* Only revision 0 is defined; a later one may move the fields */
++	if (buf[SD_EXT_GI_REV] != 0) {
++		return;
++	}
++	len = MIN(le16dec(&buf[SD_EXT_GI_LEN]), SD_EXTR_DATA_LEN);
++	num_ext = buf[SD_EXT_GI_NUM_EXT];
++	off = SD_EXT_GI_FIRST_EXT;
++	found = false;
++	addr = 0;
++	for (i = 0; i < num_ext && off + SD_EXT_DESC_SIZE <= len; i++) {
++		if (le16dec(&buf[off + SD_EXT_DESC_SFC]) == SD_EXT_SFC_PERF &&
++		    buf[off + SD_EXT_DESC_NUM_REGS] == 1) {
++			addr = le32dec(&buf[off + SD_EXT_DESC_REG_ADDR]);
++			found = true;
++			break;
++		}
++		next = le16dec(&buf[off + SD_EXT_DESC_NEXT]);
++		/* A malformed list must not make us loop forever */
++		if (next <= off) {
++			break;
++		}
++		off = next;
++	}
++	if (!found) {
++		return;
++	}
++	softc->perf_fno = SD_EXT_REG_FNO(addr);
++	softc->perf_page = SD_EXT_REG_PAGE(addr);
++	softc->perf_off = SD_EXT_REG_OFF(addr);
++	/* The CMD48/49 address cannot reach past the end of the page */
++	if (softc->perf_off + SD_EXT_PERF_CACHE_FLUSH >= SD_EXTR_DATA_LEN) {
++		return;
++	}
++	if (sdda_read_ext_reg(periph, ccb, softc->perf_fno, softc->perf_page,
++	    softc->perf_off, SD_EXT_PERF_CMDQ + 1) != 0) {
++		return;
++	}
++	cmdq = buf[SD_EXT_PERF_CMDQ] & SD_EXT_PERF_CMDQ_DEPTH;
++	if (cmdq != 0) {
++		xpt_print(periph->path, "SD command queueing advertised, "
++		    "not supported by the host stack\n");
++	}
++	if ((buf[SD_EXT_PERF_CACHE] & SD_EXT_PERF_CACHE_SUPP) == 0) {
++		return;
++	}
++	if (sdda_sd_cache == 0) {
++		xpt_print(periph->path, "SD cache left off by "
++		    "kern.cam.sdda.sd_cache\n");
++		return;
++	}
++	if (sdda_write_ext_reg(periph, ccb, softc->perf_fno, softc->perf_page,
++	    softc->perf_off + SD_EXT_PERF_CACHE_EN, 1) != 0 ||
++	    sdda_wait_ready(periph, ccb, sdda_extr_deadline()) != 0) {
++		xpt_print(periph->path, "Cannot enable SD cache\n");
++		return;
++	}
++	/*
++	 * Read the enable back, as advertising BIO_FLUSH for a card that
++	 * ignored the write would only cost time, but reporting a cache that
++	 * is not on would mislead anyone reasoning about data safety.
++	 */
++	if (sdda_read_ext_reg(periph, ccb, softc->perf_fno, softc->perf_page,
++	    softc->perf_off + SD_EXT_PERF_CACHE_EN, 1) != 0 ||
++	    (buf[0] & 1) == 0) {
++		xpt_print(periph->path, "SD cache did not turn on\n");
++		return;
++	}
++	softc->cache_enabled = true;
++	xpt_print(periph->path, "SD write cache enabled\n");
++}
++
++/* Called with the periph lock held, from a context that may sleep */
++static int
++sdda_flush_cache(struct cam_periph *periph, union ccb *ccb)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	int deadline, error;
++
++	error = sdda_write_ext_reg(periph, ccb, softc->perf_fno,
++	    softc->perf_page, softc->perf_off + SD_EXT_PERF_CACHE_FLUSH, 1);
++	if (error != 0) {
++		return (error);
++	}
++	/*
++	 * The card clears the flush bit once the cache is on flash, which
++	 * may be after it stops signaling busy.
++	 */
++	deadline = sdda_extr_deadline();
++	for (;;) {
++		error = sdda_wait_ready(periph, ccb, deadline);
++		if (error != 0) {
++			return (error);
++		}
++		error = sdda_read_ext_reg(periph, ccb, softc->perf_fno,
++		    softc->perf_page, softc->perf_off + SD_EXT_PERF_CACHE_FLUSH,
++		    1);
++		if (error != 0) {
++			return (error);
++		}
++		if ((softc->ext_reg[0] & 1) == 0) {
++			return (0);
++		}
++		if (ticks - deadline >= 0) {
++			return (ETIMEDOUT);
++		}
++		cam_periph_sleep(periph, &softc->perf_off, PRIBIO, "sddafls", 1);
++	}
++}
++
++static void
++sdda_flush_task(void *context, int pending)
++{
++	struct cam_periph *periph = (struct cam_periph *)context;
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	struct sdda_part *part;
++	union ccb *ccb;
++	struct bio *bp;
++	int error;
++
++	ccb = xpt_alloc_ccb();
++	xpt_setup_ccb(&ccb->ccb_h, periph->path, CAM_PRIORITY_NORMAL);
++
++	cam_periph_lock(periph);
++	bp = softc->flush_bp;
++	part = (struct sdda_part *)bp->bio_disk->d_drv1;
++	if ((periph->flags & CAM_PERIPH_INVALID) != 0) {
++		error = ENXIO;
++	} else {
++		error = sdda_flush_cache(periph, ccb);
++	}
++	if (error != 0) {
++		xpt_print(periph->path, "SD cache flush failed, error %d\n",
++		    error);
++		/* The data may still be in the cache only */
++		part->flags |= SDDA_FLAG_DIRTY;
++	}
++	softc->flush_bp = NULL;
++	biofinish(bp, NULL, error);
++	sddaschedule(periph);
++	cam_periph_unlock(periph);
++
++	xpt_free_ccb(ccb);
++	cam_periph_release(periph);
++}
++
++static void
++sddashutdown(void *arg, int howto)
++{
++	struct cam_periph *periph;
++	struct sdda_softc *softc;
++	union ccb *ccb;
++	bool dirty;
++	int error, i;
++
++	/*
++	 * A flush needs interrupts and sleeping; after a panic neither is
++	 * available, and the card keeps what it already moved to flash.
++	 */
++	if (SCHEDULER_STOPPED()) {
++		return;
++	}
++
++	ccb = xpt_alloc_ccb();
++	CAM_PERIPH_FOREACH(periph, &sddadriver) {
++		softc = (struct sdda_softc *)periph->softc;
++		cam_periph_lock(periph);
++		/* A BIO_FLUSH in progress leaves the card clean when done */
++		while (softc->flush_bp != NULL) {
++			cam_periph_sleep(periph, &softc->perf_off, PRIBIO,
++			    "sddashd", 1);
++		}
++		dirty = false;
++		for (i = 0; i < MMC_PART_MAX; i++) {
++			if (softc->part[i] != NULL &&
++			    (softc->part[i]->flags & SDDA_FLAG_DIRTY) != 0) {
++				dirty = true;
++			}
++		}
++		if (softc->cache_enabled && dirty &&
++		    softc->state == SDDA_STATE_NORMAL &&
++		    (periph->flags & CAM_PERIPH_INVALID) == 0) {
++			xpt_setup_ccb(&ccb->ccb_h, periph->path,
++			    CAM_PRIORITY_NORMAL);
++			error = sdda_flush_cache(periph, ccb);
++			if (error != 0) {
++				xpt_print(periph->path, "SD cache flush at "
++				    "shutdown failed, error %d\n", error);
++			}
++		}
++		cam_periph_unlock(periph);
++	}
++	xpt_free_ccb(ccb);
++}
++
+ static void
+ sdda_start_init_task(void *context, int pending)
+ {
+@@ -1461,6 +1822,10 @@ sdda_start_init(void *context, union ccb *start_ccb)
+ 	softc->state = SDDA_STATE_NORMAL;
+ 
+ 	cam_periph_unhold(periph);
++	/* Before the disk exists, so that GEOM sees the flush capability */
++	if ((mmcp->card_features & CARD_FEATURE_MMC) == 0) {
++		sdda_sd_init_cache(periph, start_ccb);
++	}
+ 	/* MMC partitions support */
+ 	if (mmcp->card_features & CARD_FEATURE_MMC && mmc_get_spec_vers(periph) >= 4) {
+ 		sdda_process_mmc_partitions(periph, start_ccb);
+@@ -1556,6 +1921,9 @@ sdda_add_part(struct cam_periph *periph, u_int type, const char *name,
+ 	part->disk->d_maxsize = MIN(maxphys, cpi.maxio);
+ 	part->disk->d_unit = cnt;
+ 	part->disk->d_flags = 0;
++	if (sc->cache_enabled) {
++		part->disk->d_flags |= DISKFLAG_CANFLUSHCACHE;
++	}
+ 	strlcpy(part->disk->d_descr, sc->card_id_string,
+ 	    MIN(sizeof(part->disk->d_descr), sizeof(sc->card_id_string)));
+ 	strlcpy(part->disk->d_ident, sc->card_sn_string,
+@@ -1777,6 +2145,15 @@ sddastart(struct cam_periph *periph, union ccb *start_ccb)
+ 		return;
+ 	}
+ 
++	/*
++	 * Nothing queued after a BIO_FLUSH may reach the card before the
++	 * flush completes; sdda_flush_task reschedules us when it is done.
++	 */
++	if (softc->flush_bp != NULL) {
++		xpt_release_ccb(start_ccb);
++		return;
++	}
++
+ 	/* Find partition that has outstanding commands.  Prefer current partition. */
+ 	part_index = softc->part_curr;
+ 	part = softc->part[softc->part_curr];
+@@ -1873,12 +2250,27 @@ sddastart(struct cam_periph *periph, union ccb *start_ccb)
+ 	}
+ 	case BIO_FLUSH:
+ 		CAM_DEBUG(periph->path, CAM_DEBUG_TRACE, ("BIO_FLUSH\n"));
+-		sddaschedule(periph);
+-		break;
+-	case BIO_DELETE:
+-		CAM_DEBUG(periph->path, CAM_DEBUG_TRACE, ("BIO_DELETE\n"));
+-		sddaschedule(periph);
+-		break;
++		xpt_release_ccb(start_ccb);
++		if (!softc->cache_enabled ||
++		    (part->flags & SDDA_FLAG_DIRTY) == 0) {
++			biofinish(bp, NULL, 0);
++			sddaschedule(periph);
++			return;
++		}
++		/*
++		 * A flush takes several commands with busy polling in between,
++		 * which needs a thread that may sleep; sddastart runs from the
++		 * CCB allocation path and must not.
++		 */
++		if (cam_periph_acquire(periph) != 0) {
++			biofinish(bp, NULL, ENXIO);
++			return;
++		}
++		/* Cleared now, as writes that follow are held until it ends */
++		part->flags &= ~SDDA_FLAG_DIRTY;
++		softc->flush_bp = bp;
++		taskqueue_enqueue(taskqueue_thread, &softc->flush_task);
++		return;
+ 	default:
+ 		biofinish(bp, NULL, EOPNOTSUPP);
+ 		xpt_release_ccb(start_ccb);
+diff --git a/sys/dev/mmc/mmcreg.h b/sys/dev/mmc/mmcreg.h
+index e5783249c..00e4c7db2 100644
+--- a/sys/dev/mmc/mmcreg.h
++++ b/sys/dev/mmc/mmcreg.h
+@@ -347,6 +347,38 @@ struct mmc_request {
+ 			/* reserved: 50 */
+ 			/* reserved: 57 */
+ 
++/* Class 11: Function extension commands (SD 4.0 and later) */
++#define	SD_READ_EXTR_SINGLE	48
++#define	SD_WRITE_EXTR_SINGLE	49
++#define	SD_EXTR_ARG(fno, page, off, len)				\
++	((((uint32_t)(fno) & 0xf) << 27) | (((uint32_t)(page) & 0xff) << 18) | \
++	(((uint32_t)(off) & 0x1ff) << 9) | (((uint32_t)(len) - 1) & 0x1ff))
++#define	SD_EXTR_DATA_LEN	512
++
++/* General Information block: function 0, page 0, offset 0 */
++#define	SD_EXT_GI_REV		0
++#define	SD_EXT_GI_LEN		2
++#define	SD_EXT_GI_NUM_EXT	4
++#define	SD_EXT_GI_FIRST_EXT	16
++/* Extension descriptor fields, relative to the descriptor */
++#define	SD_EXT_DESC_SFC		0
++#define	SD_EXT_DESC_NEXT	40
++#define	SD_EXT_DESC_NUM_REGS	42
++#define	SD_EXT_DESC_REG_ADDR	44
++#define	SD_EXT_DESC_SIZE	48
++#define	SD_EXT_REG_FNO(a)	(((a) >> 18) & 0xf)
++#define	SD_EXT_REG_PAGE(a)	(((a) >> 9) & 0xff)
++#define	SD_EXT_REG_OFF(a)	((a) & 0x1ff)
++/* Standard function code of the performance enhancement extension */
++#define	SD_EXT_SFC_PERF		2
++/* Performance enhancement register fields, relative to its offset */
++#define	SD_EXT_PERF_CACHE	4
++#define	 SD_EXT_PERF_CACHE_SUPP	 (1 << 0)
++#define	SD_EXT_PERF_CMDQ	6
++#define	 SD_EXT_PERF_CMDQ_DEPTH	 0x1f
++#define	SD_EXT_PERF_CACHE_EN	260
++#define	SD_EXT_PERF_CACHE_FLUSH	261
++
+ /* Application specific commands for SD */
+ #define	ACMD_SET_BUS_WIDTH	6
+ #define	ACMD_SD_STATUS		13
+@@ -692,6 +724,11 @@ struct mmc_scr {
+ 	unsigned char		bus_widths;
+ #define	SD_SCR_BUS_WIDTH_1	(1 << 0)
+ #define	SD_SCR_BUS_WIDTH_4	(1 << 2)
++	unsigned char		cmd_support;
++#define	SD_SCR_CMD20_SUPPORT	(1 << 0)
++#define	SD_SCR_CMD23_SUPPORT	(1 << 1)
++#define	SD_SCR_CMD48_SUPPORT	(1 << 2)
++#define	SD_SCR_CMD58_SUPPORT	(1 << 3)
+ };
+ 
+ struct mmc_sd_status {
+-- 
+2.43.0
+
