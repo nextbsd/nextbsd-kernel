@@ -1,4 +1,4 @@
-From 0347c9c7d6e451cde70505d5c13e86b592b1d06b Mon Sep 17 00:00:00 2001
+From f4cf142bdebbc16686b23e1e3155b57ce63ae38f Mon Sep 17 00:00:00 2001
 From: probonopd <probonopd@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 13:07:01 +0000
 Subject: [PATCH 125/126] NextBSD: MMCCAM: switch SD cards to 1.8 V and UHS-I
@@ -36,24 +36,32 @@ and SDR25 that both sides support (CMD6 group 1), sets the host timing
 and clock, and tunes. If tuning fails it tries the next slower mode.
 
 The probe read the host's 1.8 V capability from the host_caps of the
-CCB it was starting PROBE_RESET_BUS with. Nothing fills that field in,
-so the probe may never have asked for 1.8 V at all. It now takes the capability from the answer to
-XPT_MMC_GET_TRAN_SETTINGS. On the first Pi 5 test the card stayed at
-3.3 V with no message at all, and the probe logged only through
-CAM_DEBUG, which release kernels do not have. So a card left at 3.3 V
-on a 1.8 V host now says why, once per probe: the host has no 1.8 V,
-S18R was not sent, or the card did not answer S18A. A failed switch
-prints whether CMD11 or the host's voltage switch failed before the
-probe falls back to 3.3 V.
+CCB it starts PROBE_RESET_BUS with. That CCB is freshly allocated and
+zero-filled, so the probe never switched, even when the card answered
+S18A. It now takes the capability from the answer to
+XPT_MMC_GET_TRAN_SETTINGS.
+
+S18R went only into the first 10 ACMD41 polls. A card that was still
+busy after that (a SanDisk A2 card needs 17 or 18, nextbsd/nextbsd#981)
+finished initializing without S18R and stayed at 3.3 V. Every poll of
+one initialization now carries the same argument. It carries S18R if
+the host can do 1.8 V, and only a failed switch, which restarts the
+probe, drops it.
+
+Release kernels have no CAM_DEBUG, so a card left at 3.3 V on a 1.8 V
+host now prints the reason once per probe: either the card did not
+answer S18A, or the switch failed, in which case the message says
+whether CMD11 or the host's voltage switch failed before the probe
+falls back to 3.3 V.
 ---
  sys/cam/cam_ccb.h        |   1 +
  sys/cam/mmc/mmc_da.c     | 215 ++++++++++++++++++++++-----
- sys/cam/mmc/mmc_xpt.c    | 139 +++++++++++++++---
+ sys/cam/mmc/mmc_xpt.c    | 147 ++++++++++++++++---
  sys/dev/mmc/mmcreg.h     |   3 +
  sys/dev/sdhci/sdhci.c    | 303 +++++++++++++++++++++++++++++++++++++--
  sys/dev/sdhci/sdhci.h    |   2 +
  sys/dev/sdhci/sdhci_if.m |  20 +++
- 7 files changed, 620 insertions(+), 63 deletions(-)
+ 7 files changed, 628 insertions(+), 63 deletions(-)
 
 diff --git a/sys/cam/cam_ccb.h b/sys/cam/cam_ccb.h
 index 1f110686a..fe11d8955 100644
@@ -356,7 +364,7 @@ index 322141a72..768d91559 100644
  
  	cam_periph_unhold(periph);
 diff --git a/sys/cam/mmc/mmc_xpt.c b/sys/cam/mmc/mmc_xpt.c
-index eabc8f5c8..7b69fb405 100644
+index eabc8f5c8..248adba2d 100644
 --- a/sys/cam/mmc/mmc_xpt.c
 +++ b/sys/cam/mmc/mmc_xpt.c
 @@ -98,6 +98,8 @@ typedef enum {
@@ -410,19 +418,27 @@ index eabc8f5c8..7b69fb405 100644
  		uint32_t hv = mmc_highest_voltage(softc->host_ocr);
  		CAM_DEBUG(start_ccb->ccb_h.path, CAM_DEBUG_PROBE, ("resetting the bus\n"));
  		init_standard_ccb(start_ccb, XPT_MMC_SET_TRAN_SETTINGS);
-@@ -730,8 +738,10 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+@@ -730,8 +738,18 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
  			 * XXX: Don't set CCS if no response to CMD8.
  			 */
  			uint32_t cmd_arg = MMC_OCR_CCS | mmcp->card_ocr; /* CCS + ocr */
 -			if (softc->acmd41_count < 10 && mmcp->card_ocr != 0 )
-+			if (softc->acmd41_count < 10 && mmcp->card_ocr != 0 &&
++			/*
++			 * Every poll of one initialization must carry the same
++			 * argument: a card that is still busy after the first
++			 * few polls (some A2 cards take 17 or more) otherwise
++			 * finishes with S18R clear and stays at 3.3 V.  Only a
++			 * failed switch, which restarts the probe, drops it.
++			 */
++			if (mmcp->card_ocr != 0 &&
++			    (softc->flags & PROBE_FLAG_HOST_CAN_DO_18V) != 0 &&
 +			    (softc->flags & PROBE_FLAG_NO_18V) == 0) {
  				cmd_arg |= MMC_OCR_S18R;
 +			}
  			mmcio->cmd.arg = cmd_arg;
  			mmcio->cmd.flags = MMC_RSP_R3 | MMC_CMD_BCR;
  			softc->acmd41_count++;
-@@ -743,6 +753,28 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+@@ -743,6 +761,28 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
  		mmcio->stop.opcode = 0;
  		break;
  
@@ -451,7 +467,7 @@ index eabc8f5c8..7b69fb405 100644
  	case PROBE_GET_CID: /* XXX move to mmc_da */
  		init_standard_ccb(start_ccb, XPT_MMC_IO);
  		mmcio->cmd.opcode = MMC_ALL_SEND_CID;
-@@ -863,6 +895,13 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+@@ -863,6 +903,13 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
  		struct ccb_trans_settings_mmc *cts;
  		cts = &done_ccb->cts.proto_specific.mmc;
  		softc->host_ocr = cts->host_ocr;
@@ -465,7 +481,7 @@ index eabc8f5c8..7b69fb405 100644
  		CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE, ("done with PROBE_GET_HOST_OCR (Got OCR=%x\n", softc->host_ocr));
  		PROBE_SET_ACTION(softc, PROBE_RESET_BUS);
  		break;
-@@ -1069,22 +1108,39 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+@@ -1069,22 +1116,39 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
  				mmcp->card_features |= CARD_FEATURE_SDHC;
  			}
  
@@ -500,19 +516,19 @@ index eabc8f5c8..7b69fb405 100644
 +				    ("Card accepts 1.8V signaling, switching\n"));
 +				PROBE_SET_ACTION(softc, PROBE_VOLTAGE_SWITCH);
 +			} else if ((mmcio->cmd.resp[0] & MMC_OCR_CARD_BUSY) &&
++			    (mmcio->cmd.arg & MMC_OCR_VOLTAGE) != 0 &&
 +			    (softc->flags & PROBE_FLAG_NO_18V) == 0) {
 +				/*
 +				 * Said once per probe, so that a card left at
 +				 * 3.3 V on a UHS-I host shows which side
-+				 * declined.
++				 * declined.  Hosts without 1.8 V are most
++				 * boards, where the line would only be noise;
++				 * bcm2712_sdhci says why its slot has none.
 +				 */
 +				if ((softc->flags & PROBE_FLAG_HOST_CAN_DO_18V) == 0) {
-+					xpt_print(path, "1.8V signaling not "
-+					    "offered: host lacks it\n");
-+				} else if ((mmcio->cmd.arg & MMC_OCR_S18R) == 0) {
-+					xpt_print(path, "1.8V signaling not "
-+					    "requested (ACMD41 retry %d)\n",
-+					    softc->acmd41_count);
++					CAM_DEBUG(done_ccb->ccb_h.path,
++					    CAM_DEBUG_PROBE, ("1.8V signaling "
++					    "not offered: host lacks it\n"));
 +				} else {
 +					xpt_print(path, "1.8V signaling "
 +					    "declined by the card (OCR %08x)\n",
@@ -520,7 +536,7 @@ index eabc8f5c8..7b69fb405 100644
  				}
  			}
  		} else {
-@@ -1096,6 +1152,49 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+@@ -1096,6 +1160,49 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
  
  		break;
  	}
@@ -1033,5 +1049,5 @@ index c2f852d1c..112ada4d3 100644
 +	struct sdhci_slot	*slot;
 +} DEFAULT null_switch_vccq;
 -- 
-2.47.3
+2.43.0
 
