@@ -1,4 +1,4 @@
-From bdce09448f8d3bf08e80b1ef076a80e4b6aaf1dd Mon Sep 17 00:00:00 2001
+From 6aabb559b5476f899996b5153e023f701bc8a01a Mon Sep 17 00:00:00 2001
 From: probonopd <probonopd@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 13:07:02 +0000
 Subject: [PATCH 126/126] NextBSD: bcm2712_sdhci: UHS-I on the Pi 5 SD slot
@@ -433,5 +433,5 @@ index 5e073488a..66ebae712 100644
  	DEVMETHOD_END
  };
 -- 
-2.47.3
+2.43.0
 
