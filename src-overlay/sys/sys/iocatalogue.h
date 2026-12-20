@@ -105,6 +105,17 @@
  */
 #define	IOCAT_MEDIA_PREFIX		"media:"
 
+/*
+ * IOResources: Darwin's always-present nub, for kexts without hardware (zram).
+ * Same string path, prefixed "resources:" + the personality's own bundle ID,
+ * so every such personality matches by itself instead of competing for one
+ * shared string. The kernel offers the nub once per pushed personality; no
+ * new record, ioctl or provider class. IOResourceMatch is not interpreted:
+ * nothing publishes resources here, so every IOResources personality matches
+ * as soon as it is pushed.
+ */
+#define	IOCAT_RESOURCES_PREFIX		"resources:"
+
 /* Longest FDT compatible string we will store, including NUL. */
 #define	IOCAT_COMPAT_MAX		128
 
