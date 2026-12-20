@@ -266,6 +266,46 @@ jobs:
           name: rpi5-kernel-elf-arm64
           path: /tmp/rpi5-elf/kernel
 
+      # arm64 only: the NEXTBSD kernel as an arm64 Linux `Image`, for every
+      # 64-bit Raspberry Pi before the Pi 5: Pi 2 B v1.2, Pi 3, Zero 2 W (all
+      # BCM2837), Pi 4 B, 400, CM4 (BCM2711). Their firmware loads it directly
+      # as kernel8.img, like the Pi 5 one, so these boards need neither U-Boot
+      # nor loader.efi (nextbsd/nextbsd#953). No new KERNCONF: NEXTBSD
+      # includes GENERIC, which keeps the BCM2837 and BCM2711 drivers
+      # (SOC_BRCM_BCM2837, SOC_BRCM_BCM2838) that NEXTBSD-RPI5 drops, and
+      # std.arm64 already sets LINUX_BOOT_ABI, so the firmware's x0 = FDT entry and its
+      # /chosen/bootargs (cmdline.txt) work. It has no early console, since
+      # SOCDEV_PA would tie it to one board.
+      - name: Build NEXTBSD kernel.bin (arm64 booti image, Pi 2 v1.2 to Pi 4)
+        if: matrix.target == 'arm64'
+        run: |
+          set -eu
+          cd /usr/src
+          KO="usr/src/arm64.aarch64/sys/NEXTBSD"
+          test -f "/usr/obj/$KO/kernel" || { echo "no NEXTBSD kernel at /usr/obj/$KO" >&2; exit 1; }
+          grep -qE '^#define[[:space:]]+LINUX_BOOT_ABI[[:space:]]' "/usr/obj/$KO/opt_global.h" \
+            || { echo "LINUX_BOOT_ABI absent from opt_global.h: the firmware could not boot it" >&2; exit 1; }
+          ./tools/build/make.py \
+            --cross-bindir="${CROSS_BINDIR}" \
+            TARGET=arm64 TARGET_ARCH=aarch64 \
+            KERNCONF=NEXTBSD \
+            NO_MODULES=yes \
+            buildenv BUILDENV_SHELL="make -C /usr/obj/$KO kernel.bin"
+          MAGIC=$(od -An -tx1 -j56 -N4 "/usr/obj/$KO/kernel.bin" | tr -d ' \n')
+          echo "Image_header magic @56: $MAGIC"
+          test "$MAGIC" = "41524d64" || { echo "BAD or MISSING arm64 Image header" >&2; exit 1; }
+          mkdir -p /tmp/rpi-kernel8
+          # Moved out of the obj dir, so the kernel tarball below stays as it was.
+          mv "/usr/obj/$KO/kernel.bin" /tmp/rpi-kernel8/kernel8.img
+          echo "kernel8.img (Pi 2 v1.2 to Pi 4): $(wc -c < /tmp/rpi-kernel8/kernel8.img) bytes"
+
+      - name: Upload the Pi 2 v1.2 to Pi 4 kernel8.img
+        if: matrix.target == 'arm64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpi-kernel8-arm64
+          path: /tmp/rpi-kernel8/kernel8.img
+
       # Tar the obj tree IN-CONTAINER, where /usr/obj perms are intact. The
       # exec bit (bmake, cross-tools) survives inside the tar stream; a raw
       # upload-artifact tree comes back 0644 and breaks make.py's bmake
@@ -697,7 +737,15 @@ jobs:
           # partition carries one board's DTB: nextbsd's BOARD=rpi500 lane puts
           # bcm2712-rpi-500.dtb next to this exact file, and a Pi 5 B lane
           # would put bcm2712-rpi-5-b.dtb next to the very same one.
-          find artifacts -name 'kernel8.img' -exec cp {} out/rpi5-kernel8-arm64.img \;
+          find artifacts -path '*rpi5-kernel8-arm64/kernel8.img' -exec cp {} out/rpi5-kernel8-arm64.img \;
+          # The NEXTBSD kernel as the same kind of Image, for the Pi 2 v1.2,
+          # Pi 3, Zero 2 W and the Pi 4 family, which need the BCM2837 and
+          # BCM2711 drivers NEXTBSD-RPI5 leaves out.
+          find artifacts -path '*rpi-kernel8-arm64/kernel8.img' -exec cp {} out/rpi-kernel8-arm64.img \;
+          for f in out/rpi5-kernel8-arm64.img out/rpi-kernel8-arm64.img; do
+            [ "$(od -An -tx1 -j56 -N4 "$f" | tr -d ' \n')" = 41524d64 ] \
+              || { echo "FAIL: $f is missing or has no arm64 Image header" >&2; exit 1; }
+          done
           # Transition alias under the old name, so an nextbsd checkout that
           # has not yet moved to rpi5-kernel8-arm64.img keeps building. Delete
           # once nextbsd#414 and its follow-up have landed.
@@ -747,7 +795,10 @@ jobs:
           nextbsd (`nextbsd-kernel-<arch>.tar.gz`, plus
           `rpi5-kernel8-arm64.img` for the Raspberry Pi 5 family image lanes;
           `rpi500-kernel8-arm64.img` is a transition alias for the same
-          file). `rpi5-kernel-arm64.elf` is the same Pi kernel as an ELF, which
+          file; `rpi-kernel8-arm64.img`, the NEXTBSD kernel as the same kind
+          of image, for the 64-bit Raspberry Pis before the Pi 5: Pi 2 B v1.2,
+          Pi 3, Zero 2 W, Pi 4, 400, CM4). `rpi5-kernel-arm64.elf` is the
+          same Pi 5 kernel as an ELF, which
           `loader.efi` boots from `/boot/kernel.RPI5/kernel`; nextbsd-pkg
           packages it.
           EOF
@@ -784,6 +835,7 @@ jobs:
             out/*.tar.gz
             out/rpi5-kernel8-arm64.img
             out/rpi500-kernel8-arm64.img
+            out/rpi-kernel8-arm64.img
             out/rpi5-kernel-arm64.elf
 
       # Cascade to modules only when this run is part of the chain
