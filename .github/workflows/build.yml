@@ -23,6 +23,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # The release this build publishes, and takes the other repositories' builds
+  # from: `continuous` on main, `beta-build` on the beta branch
+  # (nextbsd/nextbsd#796). The file is the same on both branches.
+  BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
   FREEBSD_BRANCH: releng/15.1
 
 jobs:
@@ -41,7 +45,7 @@ jobs:
       # pinned source commit) -> :<arch>-fbsd-<sha>; a patch-only push or manual
       # run has no sha and falls back to :<arch>-latest. Both arches cross-build
       # on the x86_64 runner (clang cross-compiles; no emulation).
-      image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-${{ github.event.client_payload.fbsd_sha && format('fbsd-{0}', github.event.client_payload.fbsd_sha) || 'latest' }}
+      image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-${{ github.event.client_payload.fbsd_sha && format('fbsd-{0}', github.event.client_payload.fbsd_sha) || (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'latest' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -376,9 +380,9 @@ jobs:
           mkdir -p art
           # base rootfs (compat), the Darwin userland layer, and driver kexts —
           # each from its own `continuous` release; the kernel is THIS build's.
-          gh release download continuous -R nextbsd/nextbsd-freebsd-compat \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-freebsd-compat \
             --pattern 'nextbsd-base-${{ matrix.target }}.tar.gz' --dir art --clobber
-          gh release download continuous -R nextbsd/nextbsd-userland \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-userland \
             --pattern 'nextbsd-userland-${{ matrix.target }}.tar.gz' --dir art --clobber
           # Third-party base programs (zsh, sudo, pico) live in nextbsd-contrib by
           # the repo boundary rule, so none of the above ships them. Without it the
@@ -386,7 +390,7 @@ jobs:
           # gives admin -- and the serial reads "login: /bin/zsh: No such file or
           # directory" in a getty loop, which the login gate below then reports as
           # a kernel boot regression.
-          gh release download continuous -R nextbsd/nextbsd-contrib \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-contrib \
             --pattern 'nextbsd-contrib-${{ matrix.target }}.tar.gz' --dir art --clobber
           # Kexts by exact asset name, never a '*kext*' wildcard: the release
           # once also held a stale, arch-less graphics-kexts.tar.gz (Aug 18,
@@ -398,12 +402,12 @@ jobs:
           # Each comes from its own repo. Every kext asset must be there:
           # a missing one fails the lane instead of booting an image without
           # it (nextbsd/nextbsd#552).
-          gh release download continuous -R nextbsd/nextbsd-kernel-extensions-graphics \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-kernel-extensions-graphics \
             --pattern 'graphics-kexts-${{ matrix.target }}.tar.gz' --dir art --clobber
-          gh release download continuous -R nextbsd/nextbsd-kernel-extensions \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-kernel-extensions \
             --pattern 'freebsd-kexts-${{ matrix.target }}.tar.gz' --dir art --clobber
           if [ "${{ matrix.target }}" = amd64 ]; then
-            gh release download continuous -R nextbsd/nextbsd-kernel-extensions-nvidia \
+            gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-kernel-extensions-nvidia \
               --pattern 'nvidia-kexts-amd64.tar.gz' --dir art --clobber
           fi
           export BASE_TGZ="$PWD/art/nextbsd-base-${{ matrix.target }}.tar.gz"
@@ -419,14 +423,14 @@ jobs:
           # also this kernel's. (Kexts are rebuilt by a merge to each kext
           # repo, a manual run of its workflow, or freebsd-src's Sync Fork
           # with force.)
-          EXPECT_KERNEL_BUILD_ID="$(gh release download continuous -R nextbsd/nextbsd-kernel \
+          EXPECT_KERNEL_BUILD_ID="$(gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-kernel \
             --pattern KERNEL-BUILD-ID --output - )"
           [ -n "$EXPECT_KERNEL_BUILD_ID" ] || { echo "FAIL: no published KERNEL-BUILD-ID" >&2; exit 1; }
           export EXPECT_KERNEL_BUILD_ID
           echo "kexts must be built for the published kernel $EXPECT_KERNEL_BUILD_ID"
           # pkg-free /etc seed from nextbsd-overlays (no git in container), same
           # as nextbsd-userland's assembly step.
-          gh api repos/nextbsd/nextbsd-overlays/tarball/main > /tmp/overlays.tar.gz
+          gh api repos/nextbsd/nextbsd-overlays/tarball/${{ (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'main' }} > /tmp/overlays.tar.gz
           mkdir -p "$WORK/seed"
           tar -C "$WORK/seed" --strip-components=1 -xzf /tmp/overlays.tar.gz
           export SEED_ROOTFS="$WORK/seed/rootfs"
@@ -666,9 +670,9 @@ jobs:
   # Single non-matrix job (not a per-arch step) so the two legs don't race on
   # release creation; it collects both arches' artifacts and publishes once.
   publish:
-    name: publish continuous
+    name: publish
     needs: kernel
-    if: github.ref == 'refs/heads/main'
+    if: (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/beta' && github.event_name == 'workflow_dispatch'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -768,11 +772,11 @@ jobs:
 
       # Stable asset names (no datestamp) → each publish overwrites in place, so
       # the release never accumulates stale assets and needs no delete step.
-      - name: Publish to continuous release
+      - name: Publish to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: continuous
-          name: Continuous kernel build
+          tag_name: ${{ env.BUILD_RELEASE }}
+          name: ${{ env.BUILD_RELEASE == 'beta-build' && 'Beta' || 'Continuous' }} kernel build
           body_path: notes.md
           prerelease: true
           target_commitish: ${{ github.sha }}
