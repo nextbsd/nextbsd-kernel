@@ -85,6 +85,7 @@ static void iocat_rematch_pending(void);
  * restarted by launchd and re-pushing); that one is wanted, because a device
  * the new set claims would otherwise never get its load request. */
 static void iocat_rematch_present(void);
+static void iocat_offer_resources(const char *bundle);
 /* HID bus, virtio and VMBus children (#360): defined with the nomatch
  * handler, also used by the present-scan. */
 struct iocat_match_work;
@@ -370,6 +371,16 @@ iocat_add_compat(struct iocat_add_compat *ua)
 	iocat_count++;
 	sx_xunlock(&iocat_lock);
 
+	/* IOResources has no device to be seen unmatched: offer it here. */
+	for (i = 0; i < ua->ncompat; i++) {
+		if (strncmp(&compat[(size_t)i * IOCAT_COMPAT_MAX],
+		    IOCAT_RESOURCES_PREFIX,
+		    sizeof(IOCAT_RESOURCES_PREFIX) - 1) == 0) {
+			iocat_offer_resources(ua->bundle_id);
+			break;
+		}
+	}
+
 	/* Same push-triggers-match as the PCI path: a device may already have
 	 * gone unmatched before this personality existed. */
 	iocat_schedule_rematch();
@@ -431,6 +442,7 @@ enum iocat_kind {
 	IOCAT_KIND_VIRTIO,	/* match_word (virtio device type) */
 	IOCAT_KIND_VMBUS,	/* compat ("vmbus:<class GUID>") */
 	IOCAT_KIND_MEDIA,	/* compat, compat2 ("media:<content>", #364) */
+	IOCAT_KIND_RESOURCES,	/* compat ("resources:<bundle ID>") */
 };
 
 struct iocat_match_work {
@@ -604,6 +616,7 @@ iocat_lookup_work(const struct iocat_match_work *w, char *buf, size_t buflen,
 	switch (w->kind) {
 	case IOCAT_KIND_FDT:
 	case IOCAT_KIND_VMBUS:
+	case IOCAT_KIND_RESOURCES:
 		return (iocat_lookup_compat(w->compat, buf, buflen, score_out));
 	case IOCAT_KIND_HID:
 		/* Darwin precedence: a vendor/product personality, then usage. */
@@ -709,6 +722,25 @@ iocat_remember_pending(struct iocat_match_work *w)
 	}
 	STAILQ_INSERT_TAIL(&iocat_pending, w, link);
 	mtx_unlock(&iocat_work_mtx);
+}
+
+/*
+ * IOResources (Darwin's always-present nub) has no newbus device that could
+ * go unmatched, so a personality for it would never be tried. Queue one
+ * pending item per pushed personality instead; the rematch the push schedules
+ * finds its own "resources:<bundle ID>" string and requests the load.
+ */
+static void
+iocat_offer_resources(const char *bundle)
+{
+	struct iocat_match_work *w;
+
+	w = malloc(sizeof(*w), M_IOCAT, M_WAITOK | M_ZERO);
+	w->kind = IOCAT_KIND_RESOURCES;
+	strlcpy(w->devname, bundle, sizeof(w->devname));
+	snprintf(w->compat, sizeof(w->compat), "%s%s", IOCAT_RESOURCES_PREFIX,
+	    bundle);
+	iocat_remember_pending(w);
 }
 
 /* Re-run the matcher over every pending (unmatched) device — called after a
