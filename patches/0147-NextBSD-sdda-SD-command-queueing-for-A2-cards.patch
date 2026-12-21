@@ -1,0 +1,692 @@
+From 59ad9c1d2967c442a701ca0468791c5d3bb9f1f1 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:15:35 +0000
+Subject: [PATCH] NextBSD: sdda: SD command queueing for A2 cards
+
+A2 cards are rated with two features: the write cache, which sdda
+turns on by default, and command queueing. With
+queueing the host hands the card several read and write tasks at once,
+and the card runs them in the order that suits its flash. sdda only
+printed a line when a card offered it.
+
+Queueing needs no command queue engine in the host. Each task is
+CMD44 (task ID, direction, block count) and CMD45 (start address).
+CMD13 with bit 15 set returns the queue status register, which marks
+the tasks that are ready. CMD46/CMD47 move a ready task's data. CMD43
+discards the queue. Under MMCCAM the SIM still runs one command at a
+time, but the card sees up to 16 tasks ahead.
+
+Queueing is on by default when the card offers it and the host is
+sdhci(4). sdda sets the enable bit (byte 262 of the performance
+enhancement register) and reads it back. Unlike the cache, queueing
+does not weaken fsync(2): a write task completes only once the card
+has taken its data, as a legacy write does. The A2 card tested on a
+Pi 500 ignores the enable while its cache is off, so sdda turns the
+cache on first. CMD46/47 must not be followed by CMD12. sdhci sends CMD12 only
+when the request carries one, but aw_mmc, for example, adds it to
+every multi-block transfer, so other hosts are left out. The loader
+tunable kern.cam.sdda.sd_cmdq=0 turns queueing off.
+
+In queue mode the legacy CMD17/18/24/25 are not allowed, and a task
+takes several commands, so sddastart() hands the work to a worker on
+taskqueue_thread:
+- The worker fills the card's queue from the bio queue and polls the
+  queue status register.
+- It runs each ready task and completes its bio.
+- BIO_FLUSH is a barrier: the card's queue drains first, then the
+  cache is flushed.
+- Any failed command, or a task that is not ready within 5 s, discards
+  the queue with CMD43 and fails the bios that had tasks with EIO. It
+  then takes the card out of queue mode and falls back to the legacy
+  path for the rest of the session.
+- Crash dumps use one polled task at a time.
+- The shutdown flush waits for the worker.
+---
+ sys/cam/mmc/mmc_da.c | 503 ++++++++++++++++++++++++++++++++++++++++++-
+ sys/dev/mmc/mmcreg.h |  24 ++-
+ 2 files changed, 516 insertions(+), 11 deletions(-)
+
+diff --git a/sys/cam/mmc/mmc_da.c b/sys/cam/mmc/mmc_da.c
+index 6683c9d92..b7b49ee84 100644
+--- a/sys/cam/mmc/mmc_da.c
++++ b/sys/cam/mmc/mmc_da.c
+@@ -99,6 +99,18 @@ typedef enum {
+ 
+ struct sdda_softc;
+ 
++/*
++ * Command queue limits.  The card may offer 32 tasks; the driver keeps few
++ * because every task pins a bio and the SIM runs one command at a time.
++ */
++#define	SDDA_CQ_MAX_DEPTH	16
++#define	SDDA_CQ_TASK_TIMEOUT_MS	5000
++
++struct sdda_cq_slot {
++	struct bio *bp;
++	int deadline;
++};
++
+ struct sdda_part {
+ 	struct disk *disk;
+ 	struct bio_queue_head bio_queue;
+@@ -154,6 +166,16 @@ struct sdda_softc {
+ 	uint16_t perf_off;
+ 	struct bio *flush_bp;	/* BIO_FLUSH owned by flush_task */
+ 	struct task flush_task;
++	/* SD command queueing, see sdda_cq_worker() */
++	bool	cq_enabled;	/* card is in queue mode: no CMD17/18/24/25 */
++	bool	cq_busy;	/* worker enqueued or running */
++	bool	cq_hold;	/* shutdown flush runs, do not start the worker */
++	bool	cq_dump_init;
++	u_int	cq_depth;
++	u_int	cq_nused;
++	uint32_t cq_used;	/* bit n set: task ID n is in use */
++	struct sdda_cq_slot cq_slot[SDDA_CQ_MAX_DEPTH];
++	struct task cq_task;
+ 	uint8_t	ext_reg[SD_EXTR_DATA_LEN];
+ };
+ 
+@@ -192,9 +214,15 @@ static void sdda_process_mmc_partitions(struct cam_periph *periph, union ccb *st
+ static uint32_t sdda_get_host_caps(struct cam_periph *periph, union ccb *ccb);
+ static int mmc_select_card(struct cam_periph *periph, union ccb *ccb, uint32_t rca);
+ static void sdda_sd_init_cache(struct cam_periph *periph, union ccb *ccb);
++static void sdda_sd_enable_cache(struct cam_periph *periph, union ccb *ccb);
++static void sdda_sd_init_cmdq(struct cam_periph *periph, union ccb *ccb,
++    u_int cmdq);
+ static int sdda_flush_cache(struct cam_periph *periph, union ccb *ccb);
+ static void sdda_flush_task(void *context, int pending);
+ static void sddashutdown(void *arg, int howto);
++static void sdda_cq_worker(void *context, int pending);
++static int sdda_cq_dump(struct cam_periph *periph, void *virtual,
++    off_t offset, size_t length);
+ static inline uint32_t mmc_get_sector_size(struct cam_periph *periph) {return MMC_SECTOR_SIZE;}
+ 
+ static SYSCTL_NODE(_kern_cam, OID_AUTO, sdda, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+@@ -213,6 +241,15 @@ static int sdda_sd_cache = 0;
+ SYSCTL_INT(_kern_cam_sdda, OID_AUTO, sd_cache, CTLFLAG_RDTUN,
+     &sdda_sd_cache, 0, "Enable the write cache of SD cards that have one.");
+ 
++/*
++ * Unlike the cache, queueing does not weaken fsync(2): a write task completes
++ * only once the card has taken its data, as a legacy write does.  Setting 0
++ * is the way out if a card misbehaves in queue mode.
++ */
++static int sdda_sd_cmdq = 1;
++SYSCTL_INT(_kern_cam_sdda, OID_AUTO, sd_cmdq, CTLFLAG_RDTUN,
++    &sdda_sd_cmdq, 1, "Use SD command queueing on cards that offer it.");
++
+ /*
+  * The SD specification allows up to one second for a cache enable or
+  * flush to complete; give the same time to every extension register access.
+@@ -819,6 +856,7 @@ sddaregister(struct cam_periph *periph, void *arg)
+ 	periph->softc = softc;
+ 	softc->periph = periph;
+ 	TASK_INIT(&softc->flush_task, 0, sdda_flush_task, periph);
++	TASK_INIT(&softc->cq_task, 0, sdda_cq_worker, periph);
+ 
+ 	xpt_schedule(periph, CAM_PRIORITY_XPT);
+ 	TASK_INIT(&softc->start_init_task, 0, sdda_start_init_task, periph);
+@@ -1273,7 +1311,7 @@ sdda_sd_init_cache(struct cam_periph *periph, union ccb *ccb)
+ 	softc->perf_page = SD_EXT_REG_PAGE(addr);
+ 	softc->perf_off = SD_EXT_REG_OFF(addr);
+ 	/* The CMD48/49 address cannot reach past the end of the page */
+-	if (softc->perf_off + SD_EXT_PERF_CACHE_FLUSH >= SD_EXTR_DATA_LEN) {
++	if (softc->perf_off + SD_EXT_PERF_CMDQ_EN >= SD_EXTR_DATA_LEN) {
+ 		return;
+ 	}
+ 	if (sdda_read_ext_reg(periph, ccb, softc->perf_fno, softc->perf_page,
+@@ -1281,10 +1319,17 @@ sdda_sd_init_cache(struct cam_periph *periph, union ccb *ccb)
+ 		return;
+ 	}
+ 	cmdq = buf[SD_EXT_PERF_CMDQ] & SD_EXT_PERF_CMDQ_DEPTH;
+-	if (cmdq != 0) {
+-		xpt_print(periph->path, "SD command queueing advertised, "
+-		    "not supported by the host stack\n");
+-	}
++	sdda_sd_enable_cache(periph, ccb);
++	sdda_sd_init_cmdq(periph, ccb, cmdq);
++}
++
++/* Called right after reading the performance enhancement register */
++static void
++sdda_sd_enable_cache(struct cam_periph *periph, union ccb *ccb)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	uint8_t *buf = softc->ext_reg;
++
+ 	if ((buf[SD_EXT_PERF_CACHE] & SD_EXT_PERF_CACHE_SUPP) == 0) {
+ 		return;
+ 	}
+@@ -1352,6 +1397,428 @@ sdda_flush_cache(struct cam_periph *periph, union ccb *ccb)
+ 	}
+ }
+ 
++/*
++ * SD command queueing.  The command set and the register bits below follow
++ * the command queue section of the SD Physical Layer Specification 6.0 (the
++ * same commands as eMMC 5.1 queueing).  They have not been checked against a
++ * card, so anything uncertain is handled conservatively.
++ *
++ *  - Performance enhancement register, byte 6 bits 4:0: queue depth field,
++ *    nonzero means supported, depth is field + 1.  Byte 262 bit 0 enables.
++ *  - CMD44 (task ID, direction, block count) and CMD45 (start address)
++ *    queue a task; CMD13 with bit 15 set returns the Queue Status Register,
++ *    where bit n set means task n is ready; CMD46/CMD47 move the data of a
++ *    ready task; CMD43 argument 1 discards the whole queue.
++ *  - CMD17/18/24/25 must not be used while queueing is on.
++ *  - CMD46/47 move the block count given in CMD44 and are not followed by
++ *    CMD12.  sdhci(4) under MMCCAM does a counted multi-block transfer with
++ *    no automatic CMD12 when the stop command opcode is zero, which
++ *    cam_fill_mmcio() guarantees.  Other host drivers are untested.
++ */
++
++/*
++ * Run one command of the queueing protocol.  Called with the periph lock
++ * held, or from the dump path, which must not sleep or take locks.
++ */
++static int
++sdda_cq_cmd(struct cam_periph *periph, union ccb *ccb, uint32_t opcode,
++    uint32_t arg, uint32_t cmdflags, struct mmc_data *d, bool polled)
++{
++	uint32_t flags;
++	int error;
++
++	if (d == NULL) {
++		flags = CAM_DIR_NONE;
++	} else {
++		flags = (d->flags & MMC_DATA_READ) != 0 ? CAM_DIR_IN :
++		    CAM_DIR_OUT;
++	}
++	cam_fill_mmcio(&ccb->mmcio,
++		       /*retries*/ 0,
++		       /*cbfcnp*/ NULL,
++		       /*flags*/ flags,
++		       /*mmc_opcode*/ opcode,
++		       /*mmc_arg*/ arg,
++		       /*mmc_flags*/ cmdflags,
++		       /*mmc_data*/ d,
++		       /*timeout*/ d != NULL ? 15 * 1000 : 0);
++	if (polled) {
++		error = cam_periph_runccb(ccb, cam_periph_error, 0,
++		    SF_NO_RECOVERY | SF_NO_RETRY, NULL);
++	} else {
++		error = cam_periph_runccb(ccb, sddaerror, CAM_FLAG_NONE,
++		    /*sense_flags*/0, NULL);
++	}
++	if (mmc_handle_reply(ccb) != MMC_ERR_NONE || error != 0) {
++		return (EIO);
++	}
++	/* The answer to CMD13 with SQS is the queue status, not card status */
++	if (opcode != MMC_SEND_STATUS &&
++	    (ccb->mmcio.cmd.resp[0] & SDDA_R1_ERRORS) != 0) {
++		return (EIO);
++	}
++	return (0);
++}
++
++static int
++sdda_cq_read_qsr(struct cam_periph *periph, union ccb *ccb, bool polled,
++    uint32_t *qsr)
++{
++	int error;
++
++	error = sdda_cq_cmd(periph, ccb, MMC_SEND_STATUS,
++	    (get_rca(periph) << 16) | MMC_Q_SEND_QSR,
++	    MMC_RSP_R1 | MMC_CMD_AC, NULL, polled);
++	if (error == 0) {
++		*qsr = ccb->mmcio.cmd.resp[0];
++	}
++	return (error);
++}
++
++/* The two commands that put a task in the card's queue */
++static int
++sdda_cq_send_task(struct cam_periph *periph, union ccb *ccb, u_int id,
++    bool rd, uint64_t blockno, u_int count, bool polled)
++{
++	struct mmc_params *mmcp = &periph->path->device->mmc_ident_data;
++	uint32_t arg;
++	int error;
++
++	error = sdda_cq_cmd(periph, ccb, MMC_Q_TASK_INFO_A,
++	    MMC_Q_INFO_A_ARG(rd, id, count), MMC_RSP_R1 | MMC_CMD_AC, NULL,
++	    polled);
++	if (error != 0) {
++		return (error);
++	}
++	arg = blockno;
++	if ((mmcp->card_features & CARD_FEATURE_SDHC) == 0) {
++		arg <<= 9;
++	}
++	return (sdda_cq_cmd(periph, ccb, MMC_Q_TASK_INFO_B, arg,
++	    MMC_RSP_R1 | MMC_CMD_AC, NULL, polled));
++}
++
++static int
++sdda_cq_exec_task(struct cam_periph *periph, union ccb *ccb, u_int id,
++    bool rd, void *buf, u_int count, bool polled)
++{
++	struct mmc_data d;
++
++	memset(&d, 0, sizeof(d));
++	d.data = buf;
++	d.len = (size_t)count * MMC_SECTOR_SIZE;
++	d.flags = rd ? MMC_DATA_READ : MMC_DATA_WRITE;
++	if (count > 1) {
++		d.flags |= MMC_DATA_MULTI;
++	}
++	return (sdda_cq_cmd(periph, ccb, rd ? MMC_Q_RD_TASK : MMC_Q_WR_TASK,
++	    MMC_Q_TASK_ID(id), MMC_RSP_R1 | MMC_CMD_ADTC, &d, polled));
++}
++
++static void
++sdda_sd_init_cmdq(struct cam_periph *periph, union ccb *ccb, u_int cmdq)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++
++	if (cmdq == 0) {
++		return;
++	}
++	if (sdda_sd_cmdq == 0) {
++		xpt_print(periph->path, "SD command queueing available, left "
++		    "off by kern.cam.sdda.sd_cmdq\n");
++		return;
++	}
++	/*
++	 * CMD46/47 move a counted number of blocks with no CMD12 after them.
++	 * sdhci(4) sends CMD12 only when the request carries one; aw_mmc, for
++	 * one, adds it to every multi-block transfer, which would break a task.
++	 */
++	if (strcmp(cam_sim_name(periph->sim), "sdhci_slot") != 0) {
++		xpt_print(periph->path, "SD command queueing not supported by "
++		    "host %s\n", cam_sim_name(periph->sim));
++		return;
++	}
++	if (sdda_write_ext_reg(periph, ccb, softc->perf_fno, softc->perf_page,
++	    softc->perf_off + SD_EXT_PERF_CMDQ_EN, 1) != 0 ||
++	    sdda_wait_ready(periph, ccb, sdda_extr_deadline()) != 0) {
++		xpt_print(periph->path, "Cannot enable SD command queueing\n");
++		return;
++	}
++	if (sdda_read_ext_reg(periph, ccb, softc->perf_fno, softc->perf_page,
++	    softc->perf_off + SD_EXT_PERF_CMDQ_EN, 1) != 0 ||
++	    (softc->ext_reg[0] & 1) == 0) {
++		xpt_print(periph->path, "SD command queueing did not turn "
++		    "on\n");
++		return;
++	}
++	softc->cq_depth = MIN(cmdq + 1, SDDA_CQ_MAX_DEPTH);
++	softc->cq_enabled = true;
++	xpt_print(periph->path, "SD command queueing enabled, depth %u\n",
++	    softc->cq_depth);
++}
++
++static void
++sdda_cq_finish_slot(struct sdda_softc *softc, u_int id, int error)
++{
++	struct bio *bp = softc->cq_slot[id].bp;
++
++	softc->cq_slot[id].bp = NULL;
++	softc->cq_used &= ~(1u << id);
++	softc->cq_nused--;
++	if (error != 0) {
++		bp->bio_resid = bp->bio_bcount;
++	} else {
++		bp->bio_resid = 0;
++	}
++	biofinish(bp, NULL, error);
++}
++
++static void
++sdda_cq_fail_tasks(struct sdda_softc *softc, int error)
++{
++	u_int id;
++
++	for (id = 0; id < SDDA_CQ_MAX_DEPTH; id++) {
++		if ((softc->cq_used & (1u << id)) != 0) {
++			sdda_cq_finish_slot(softc, id, error);
++		}
++	}
++}
++
++/*
++ * After an error the card state is unknown, so throw away its whole queue,
++ * take it out of queue mode, and let the legacy path serve what is left.
++ * Errors from the cleanup itself cannot be acted upon.
++ */
++static void
++sdda_cq_fail(struct cam_periph *periph, union ccb *ccb)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++
++	xpt_print(periph->path, "SD command queueing failed, turning it "
++	    "off\n");
++	(void)sdda_cq_cmd(periph, ccb, MMC_Q_MANAGEMENT, MMC_Q_MGMT_ABORT_ALL,
++	    MMC_RSP_R1B | MMC_CMD_AC, NULL, false);
++	(void)sdda_write_ext_reg(periph, ccb, softc->perf_fno,
++	    softc->perf_page, softc->perf_off + SD_EXT_PERF_CMDQ_EN, 0);
++	(void)sdda_wait_ready(periph, ccb, sdda_extr_deadline());
++	sdda_cq_fail_tasks(softc, EIO);
++	/* Only now, so that sddastart() cannot run legacy I/O meanwhile */
++	softc->cq_enabled = false;
++}
++
++/* A bio that cannot be queued behind other tasks; none are outstanding */
++static void
++sdda_cq_barrier(struct cam_periph *periph, union ccb *ccb,
++    struct sdda_part *part, struct bio *bp)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	int error;
++
++	if (bp->bio_cmd != BIO_FLUSH) {
++		biofinish(bp, NULL, EOPNOTSUPP);
++		return;
++	}
++	if (!softc->cache_enabled || (part->flags & SDDA_FLAG_DIRTY) == 0) {
++		biofinish(bp, NULL, 0);
++		return;
++	}
++	part->flags &= ~SDDA_FLAG_DIRTY;
++	if ((periph->flags & CAM_PERIPH_INVALID) != 0) {
++		error = ENXIO;
++	} else {
++		error = sdda_flush_cache(periph, ccb);
++	}
++	if (error != 0) {
++		xpt_print(periph->path, "SD cache flush failed, error %d\n",
++		    error);
++		/* The data may still be in the cache only */
++		part->flags |= SDDA_FLAG_DIRTY;
++	}
++	biofinish(bp, NULL, error);
++}
++
++/*
++ * Keeps the card's queue full.  Runs in a thread that may sleep, because
++ * sddastart() cannot issue the several commands of a task, and ends when
++ * both the bio queue and the card's queue are empty.  A non read/write bio
++ * is a barrier: nothing is queued behind it until the card's queue drains.
++ */
++static void
++sdda_cq_worker(void *context, int pending)
++{
++	struct cam_periph *periph = (struct cam_periph *)context;
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	struct sdda_part *part = softc->part[0];
++	union ccb *ccb;
++	struct bio *bp;
++	uint32_t qsr;
++	u_int count, id;
++	bool barrier, rd;
++	int error;
++
++	ccb = xpt_alloc_ccb();
++	xpt_setup_ccb(&ccb->ccb_h, periph->path, CAM_PRIORITY_NORMAL);
++
++	cam_periph_lock(periph);
++	for (;;) {
++		if ((periph->flags & CAM_PERIPH_INVALID) != 0) {
++			sdda_cq_fail_tasks(softc, ENXIO);
++			break;
++		}
++		barrier = false;
++		while (!barrier && softc->cq_nused < softc->cq_depth) {
++			bp = bioq_first(&part->bio_queue);
++			if (bp == NULL) {
++				break;
++			}
++			if (bp->bio_cmd != BIO_READ &&
++			    bp->bio_cmd != BIO_WRITE) {
++				barrier = true;
++				break;
++			}
++			bioq_remove(&part->bio_queue, bp);
++			count = bp->bio_bcount / MMC_SECTOR_SIZE;
++			/* One bio is one task; CMD44 has 16 bits of count */
++			if (count == 0 || count > 0xffff ||
++			    bp->bio_bcount % MMC_SECTOR_SIZE != 0) {
++				biofinish(bp, NULL, EINVAL);
++				continue;
++			}
++			id = ffs(~softc->cq_used) - 1;
++			softc->cq_slot[id].bp = bp;
++			softc->cq_slot[id].deadline = ticks +
++			    howmany(SDDA_CQ_TASK_TIMEOUT_MS * hz, 1000) + 1;
++			softc->cq_used |= 1u << id;
++			softc->cq_nused++;
++			rd = bp->bio_cmd == BIO_READ;
++			if (!rd) {
++				part->flags |= SDDA_FLAG_DIRTY;
++			}
++			error = sdda_cq_send_task(periph, ccb, id, rd,
++			    bp->bio_pblkno, count, false);
++			if (error != 0) {
++				sdda_cq_fail(periph, ccb);
++				break;
++			}
++		}
++		if (!softc->cq_enabled) {
++			break;
++		}
++		if (softc->cq_nused == 0) {
++			bp = bioq_first(&part->bio_queue);
++			if (bp == NULL) {
++				break;
++			}
++			if (barrier) {
++				bioq_remove(&part->bio_queue, bp);
++				sdda_cq_barrier(periph, ccb, part, bp);
++			}
++			continue;
++		}
++
++		error = sdda_cq_read_qsr(periph, ccb, false, &qsr);
++		if (error != 0) {
++			sdda_cq_fail(periph, ccb);
++			break;
++		}
++		qsr &= softc->cq_used;
++		if (qsr == 0) {
++			for (id = 0; id < SDDA_CQ_MAX_DEPTH; id++) {
++				if ((softc->cq_used & (1u << id)) != 0 &&
++				    ticks - softc->cq_slot[id].deadline >= 0) {
++					break;
++				}
++			}
++			if (id < SDDA_CQ_MAX_DEPTH) {
++				xpt_print(periph->path, "SD queued task %u "
++				    "timed out\n", id);
++				sdda_cq_fail(periph, ccb);
++				break;
++			}
++			/* Nothing wakes this channel; it only paces polling */
++			cam_periph_sleep(periph, &softc->cq_nused, PRIBIO,
++			    "sddacq", 1);
++			continue;
++		}
++		for (id = 0; id < SDDA_CQ_MAX_DEPTH; id++) {
++			if ((qsr & (1u << id)) == 0) {
++				continue;
++			}
++			bp = softc->cq_slot[id].bp;
++			rd = bp->bio_cmd == BIO_READ;
++			error = sdda_cq_exec_task(periph, ccb, id, rd,
++			    bp->bio_data, bp->bio_bcount / MMC_SECTOR_SIZE,
++			    false);
++			if (error != 0) {
++				break;
++			}
++			sdda_cq_finish_slot(softc, id, 0);
++		}
++		if (error != 0) {
++			sdda_cq_fail(periph, ccb);
++			break;
++		}
++	}
++	softc->cq_busy = false;
++	KASSERT(softc->refcount >= 1, ("sdda cq refcount %d",
++	    softc->refcount));
++	softc->refcount--;
++	if ((periph->flags & CAM_PERIPH_INVALID) == 0) {
++		sddaschedule(periph);
++	}
++	cam_periph_unlock(periph);
++
++	xpt_free_ccb(ccb);
++	cam_periph_release(periph);
++}
++
++/*
++ * Crash dump: one task at a time, polled, since nothing else can run.  Any
++ * task the worker left in the card is discarded first.
++ */
++static int
++sdda_cq_dump(struct cam_periph *periph, void *virtual, off_t offset,
++    size_t length)
++{
++	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
++	struct ccb_mmcio mmcio;
++	union ccb *ccb = (union ccb *)&mmcio;
++	uint32_t qsr;
++	u_int count, i;
++	int error;
++
++	count = length / MMC_SECTOR_SIZE;
++	if (count > 0xffff) {
++		return (EIO);
++	}
++	memset(&mmcio, 0, sizeof(mmcio));
++	xpt_setup_ccb(&mmcio.ccb_h, periph->path, CAM_PRIORITY_NORMAL);
++	if (!softc->cq_dump_init) {
++		softc->cq_dump_init = true;
++		(void)sdda_cq_cmd(periph, ccb, MMC_Q_MANAGEMENT,
++		    MMC_Q_MGMT_ABORT_ALL, MMC_RSP_R1B | MMC_CMD_AC, NULL, true);
++	}
++	error = sdda_cq_send_task(periph, ccb, 0, false,
++	    offset / MMC_SECTOR_SIZE, count, true);
++	for (i = 0; error == 0; i++) {
++		error = sdda_cq_read_qsr(periph, ccb, true, &qsr);
++		if (error != 0 || (qsr & 1) != 0) {
++			break;
++		}
++		if (i >= SDDA_CQ_TASK_TIMEOUT_MS) {
++			error = ETIMEDOUT;
++			break;
++		}
++		DELAY(1000);
++	}
++	if (error == 0) {
++		error = sdda_cq_exec_task(periph, ccb, 0, false, virtual,
++		    count, true);
++	}
++	return (error);
++}
++
+ static void
+ sdda_flush_task(void *context, int pending)
+ {
+@@ -1410,7 +1877,7 @@ sddashutdown(void *arg, int howto)
+ 		softc = (struct sdda_softc *)periph->softc;
+ 		cam_periph_lock(periph);
+ 		/* A BIO_FLUSH in progress leaves the card clean when done */
+-		while (softc->flush_bp != NULL) {
++		while (softc->flush_bp != NULL || softc->cq_busy) {
+ 			cam_periph_sleep(periph, &softc->perf_off, PRIBIO,
+ 			    "sddashd", 1);
+ 		}
+@@ -1426,11 +1893,15 @@ sddashutdown(void *arg, int howto)
+ 		    (periph->flags & CAM_PERIPH_INVALID) == 0) {
+ 			xpt_setup_ccb(&ccb->ccb_h, periph->path,
+ 			    CAM_PRIORITY_NORMAL);
++			/* The worker must not start while the flush sleeps */
++			softc->cq_hold = true;
+ 			error = sdda_flush_cache(periph, ccb);
++			softc->cq_hold = false;
+ 			if (error != 0) {
+ 				xpt_print(periph->path, "SD cache flush at "
+ 				    "shutdown failed, error %d\n", error);
+ 			}
++			sddaschedule(periph);
+ 		}
+ 		cam_periph_unlock(periph);
+ 	}
+@@ -2297,6 +2768,22 @@ sddastart(struct cam_periph *periph, union ccb *start_ccb)
+ 		return;
+ 	}
+ 
++	/*
++	 * In queue mode the legacy read and write commands are illegal, and
++	 * issuing a task takes several commands; hand the work to a thread.
++	 */
++	if (softc->cq_enabled) {
++		xpt_release_ccb(start_ccb);
++		if (!softc->cq_busy && !softc->cq_hold &&
++		    bioq_first(&softc->part[0]->bio_queue) != NULL &&
++		    cam_periph_acquire(periph) == 0) {
++			softc->cq_busy = true;
++			softc->refcount++;
++			taskqueue_enqueue(taskqueue_thread, &softc->cq_task);
++		}
++		return;
++	}
++
+ 	/*
+ 	 * Nothing queued after a BIO_FLUSH may reach the card before the
+ 	 * flush completes; sdda_flush_task reschedules us when it is done.
+@@ -2559,6 +3046,10 @@ sddadump(void *arg, void *virtual, off_t offset, size_t length)
+ 	if (softc->part[softc->part_curr] != part)
+ 		return (EIO);	/* TODO implement polled partition switch */
+ 
++	if (softc->cq_enabled) {
++		return (sdda_cq_dump(periph, virtual, offset, length));
++	}
++
+ 	memset(&mmcio, 0, sizeof(mmcio));
+ 	xpt_setup_ccb(&mmcio.ccb_h, periph->path, CAM_PRIORITY_NORMAL); /* XXX needed? */
+ 
+diff --git a/sys/dev/mmc/mmcreg.h b/sys/dev/mmc/mmcreg.h
+index 2d27e86ad..ea8212a50 100644
+--- a/sys/dev/mmc/mmcreg.h
++++ b/sys/dev/mmc/mmcreg.h
+@@ -288,11 +288,24 @@ struct mmc_request {
+ 
+ /* Class 7: Lock card */
+ #define	MMC_LOCK_UNLOCK		42
+-			/* reserved: 43 */
+-			/* reserved: 44 */
+-			/* reserved: 45 */
+-			/* reserved: 46 */
+-			/* reserved: 47 */
++
++/*
++ * Command queue commands (SD Physical Layer Specification 6.0, command
++ * queue section; same set as eMMC 5.1).
++ */
++#define	MMC_Q_MANAGEMENT	43
++#define	 MMC_Q_MGMT_ABORT_ALL	 1
++#define	 MMC_Q_MGMT_ABORT_TASK	 2
++#define	MMC_Q_TASK_INFO_A	44
++#define	MMC_Q_TASK_INFO_B	45
++#define	MMC_Q_RD_TASK		46
++#define	MMC_Q_WR_TASK		47
++#define	MMC_Q_TASK_ID(id)	(((uint32_t)(id) & 0x1f) << 16)
++#define	MMC_Q_INFO_A_ARG(rd, id, cnt)					\
++	(((rd) ? (1u << 30) : 0) | MMC_Q_TASK_ID(id) |			\
++	((uint32_t)(cnt) & 0xffff))
++/* CMD13 argument bit that asks for the Queue Status Register */
++#define	MMC_Q_SEND_QSR		(1u << 15)
+ 			/* reserved: 48 */
+ 			/* reserved: 49 */
+ 			/* reserved: 50 */
+@@ -381,6 +394,7 @@ struct mmc_request {
+ #define	 SD_EXT_PERF_CMDQ_DEPTH	 0x1f
+ #define	SD_EXT_PERF_CACHE_EN	260
+ #define	SD_EXT_PERF_CACHE_FLUSH	261
++#define	SD_EXT_PERF_CMDQ_EN	262
+ 
+ /* Application specific commands for SD */
+ #define	ACMD_SET_BUS_WIDTH	6
+-- 
+2.43.0
+
