@@ -111,8 +111,9 @@ echo "=== newvers.sh identity after rebrand ==="
 grep -nE '^TYPE=|^RELEASE=|t=\$\(date|nb_arch=|VERINFO=|VERSTR=' "$nv" || true
 grep -q 'KERN_IDENT); .*nb_arch=' "$nv" || { echo "prepare-src: newvers.sh has no KERN_IDENT line to key the banner arch on" >&2; exit 1; }
 
-# __FreeBSD_version = 2700000 (nextbsd-kernel#376): the NextBSD 27.0.0 kernel,
-# still on the releng/15.1 API. newvers.sh reads it from param.h into
+# __FreeBSD_version (nextbsd-kernel#376) is the NextBSD version from abi/ABI,
+# major*100000 + minor*1000 + patch*10 (27.1.0 -> 2701000), still on the
+# FreeBSD base's API (releng/15.1). newvers.sh reads it from param.h into
 # osreldate (kern.osreldate), and it is MODULE_VERSION(kernel, ...) and every
 # module's MODULE_KERNEL_MAXVER (roundup(__FreeBSD_version, 100000) - 1,
 # sys/module.h). Kext builds run this script too, so kernel and kexts flip
@@ -122,7 +123,11 @@ grep -q 'KERN_IDENT); .*nb_arch=' "$nv" || { echo "prepare-src: newvers.sh has n
 # it. Only the value changes: newvers.sh and other build files match
 # '^#define[[:space:]]*__FreeBSD_version' as a prefix, so no second
 # similarly named define may be added.
-FBSD_VERSION=2700000
+FBSD_VERSION=$(echo "$ABI_VERSION" | awk -F. '{ printf "%d%02d%02d0", $1, $2, $3 }')
+case "$FBSD_VERSION" in
+[1-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+*) echo "prepare-src: abi/ABI version $ABI_VERSION gives no 7-digit __FreeBSD_version ($FBSD_VERSION)" >&2; exit 1 ;;
+esac
 ph=sys/sys/param.h
 FBSD_VER_RE='^#define[[:space:]]+__FreeBSD_version[[:space:]]+'
 n=$(grep -Ec "${FBSD_VER_RE}[0-9]{7}([[:space:]]|$)" "$ph" || true)
