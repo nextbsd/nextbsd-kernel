@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:47:02 +0100
+Subject: [PATCH 1/2] NextBSD: bcm2835_sdhci: read SDIO data with PIO when
+ the block is not 512 bytes
+
+The BCM43455 WLAN chip on the Raspberry Pi 4 stopped answering as soon as
+brcmfmac read more than one block at a time: sdhci_bcm0 timed out on every
+CMD53 read of 8 blocks of 64 bytes, 62 times per boot, so scanning never
+finished and wpa_supplicant never worked. Transfers shorter than 512 bytes,
+which sdhci already does with PIO, were fine.
+
+The DMA engine that bcm2835_sdhci uses moves 512 bytes per request, and a
+read is not paced by a DREQ, so it empties the data port as soon as the
+first block is ready. With the 512 byte blocks of an SD card that is exactly
+one block; SDIO functions use smaller blocks, and the engine then reads past
+the block in the FIFO. The controller loses count, the block count stops
+half way with data waiting in the FIFO and no interrupt pending, and the
+transfer times out. The register dump shows exactly that: buffer read enable
+set, interrupt status 0, block count 4 of 8.
+
+Take the DMA path only for 512 byte blocks and let sdhci's PIO code handle
+every other block size.
+---
+ sys/arm/broadcom/bcm2835/bcm2835_sdhci.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/sys/arm/broadcom/bcm2835/bcm2835_sdhci.c b/sys/arm/broadcom/bcm2835/bcm2835_sdhci.c
+index e0c4327..79906ed 100644
+--- a/sys/arm/broadcom/bcm2835/bcm2835_sdhci.c
++++ b/sys/arm/broadcom/bcm2835/bcm2835_sdhci.c
+@@ -754,6 +754,7 @@ bcm_sdhci_will_handle_transfer(device_t dev, struct sdhci_slot *slot)
+ #ifdef INVARIANTS
+ 	struct bcm_sdhci_softc *sc = device_get_softc(slot->bus);
+ #endif
++	struct mmc_data *data;
+ 
+ 	/*
+ 	 * We don't want to perform DMA in this context -- interrupts are
+@@ -779,6 +780,21 @@ bcm_sdhci_will_handle_transfer(device_t dev, struct sdhci_slot *slot)
+ 	if (BCM_SDHCI_SEGSZ_LEFT(slot) < BCM_DMA_BLOCK_SIZE)
+ 		return (0);
+ 
++	/*
++	 * One DMA request moves BCM_SDHCI_BUFFER_SIZE bytes, and a read is not
++	 * paced by a DREQ, so the engine pulls that many bytes out of the data
++	 * port as soon as the first block is ready.  That only works when a
++	 * block is that large.  SDIO functions use smaller blocks (64 bytes for
++	 * brcmfmac): the engine then reads past the block that is in the FIFO,
++	 * the controller loses count of the blocks, and the transfer stalls
++	 * with data waiting in the FIFO and no interrupt pending.  Leave those
++	 * to PIO.
++	 */
++	data = slot->curcmd->data;
++	if ((data->flags & MMC_DATA_BLOCK_SIZE) != 0 &&
++	    data->block_size != BCM_SDHCI_BUFFER_SIZE)
++		return (0);
++
+ 	return (1);
+ }
+ 
+-- 
+2.47.3
+

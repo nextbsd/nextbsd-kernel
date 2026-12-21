@@ -122,3 +122,8 @@
 0129-NextBSD-rp1_pwm-give-the-fan-pin-to-the-PWM-after-the-RP1-pin-controller-is-up.patch
 0130-NextBSD-rp1_pwm-start-the-fan-quietly-at-boot.patch
 0137-NextBSD-bcm2835_sdhost-Pi-3-and-Zero-2-W-read-the-SD-card-correctly.patch
+0138-NextBSD-raspberrypi_gpio-read-the-firmware-GPIOs-the-right-way-round.patch
+0139-NextBSD-uart_pl011-attach-the-Bluetooth-controller-of-the-Pi-3-and-Pi-4.patch
+0140-NextBSD-bcm2835_sdhci-read-SDIO-data-with-PIO-when-t.patch
+0141-NextBSD-bcm2835_sdhci-leave-the-data-interrupts-of-a.patch
+0142-NextBSD-uart_pl011-finish-short-writes-so-Bluetooth-gets-every-command.patch

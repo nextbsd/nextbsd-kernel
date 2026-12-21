@@ -1,0 +1,295 @@
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:51:44 +0100
+Subject: [PATCH] NextBSD: uart_pl011: attach the Bluetooth controller of the Pi 3 and Pi 4
+
+The Pi 3, Zero 2 W and Pi 4 wire the Bluetooth core of their combo chip
+to the PL011 (serial@7e201000) and describe it as a "bluetooth" child
+node (brcm,bcm43438-bt). Nothing used it: the PL011 driver has no flow
+control, nobody drove BT_ON, and btuart found no controller to start.
+
+When the PL011 is not the console and has such a child, the driver now
+- turns on hardware RTS/CTS (CR_RTSEN/CR_CTSEN), kept across param, so
+  the link keeps up at 3 Mbaud;
+- applies the node's "default" pins (gpio30-33 as uart0);
+- drives BT_ON (shutdown-gpios, on the firmware GPIO expander) high once
+  every device has attached, under dev.uart.N.bluetooth.power;
+- publishes compat, max_speed and bdaddr under dev.uart.N.bluetooth,
+  the interface the Pi 5's Bluetooth UART (patch 0119) gives btuart.
+---
+diff --git a/sys/dev/uart/uart_dev_pl011.c b/sys/dev/uart/uart_dev_pl011.c
+--- a/sys/dev/uart/uart_dev_pl011.c
++++ b/sys/dev/uart/uart_dev_pl011.c
+@@ -33,6 +33,8 @@
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/bus.h>
++#include <sys/gpio.h>
++#include <sys/sysctl.h>
+ 
+ #include <machine/bus.h>
+ #include <machine/machdep.h>
+@@ -42,6 +44,9 @@
+ #ifdef FDT
+ #include <dev/uart/uart_cpu_fdt.h>
+ #include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/ofw_bus_subr.h>
++#include <dev/fdt/fdt_pinctrl.h>
++#include <dev/gpio/gpiobusvar.h>
+ #endif
+ #include <dev/uart/uart_bus.h>
+ #include "uart_if.h"
+@@ -95,6 +100,8 @@
+ #define	CR_RXE		(1 << 9)	/* Receive enable */
+ #define	CR_TXE		(1 << 8)	/* Transmit enable */
+ #define	CR_UARTEN	(1 << 0)	/* UART enable */
++#define	CR_RTSEN	(1 << 14)	/* RTS hardware flow control enable */
++#define	CR_CTSEN	(1 << 15)	/* CTS hardware flow control enable */
+ 
+ #define	UART_IFLS	0x0d		/* FIFO level select register */
+ #define	IFLS_RX_SHIFT	3		/* RX level in bits [5:3] */
+@@ -337,9 +344,23 @@
+ struct uart_pl011_softc {
+ 	struct uart_softc	base;
+ 	uint16_t		imsc; /* Interrupt mask */
++	uint32_t		cr_flow; /* CR_RTSEN/CR_CTSEN kept across param */
++#ifdef FDT
++	/* A Bluetooth controller described as a child node (Pi 3, Zero 2, Pi 4). */
++	phandle_t		bt_node;
++	gpio_pin_t		bt_shutdown;	/* BT_ON */
++	int			bt_power;
++	uint32_t		bt_max_speed;
++	char			bt_compat[64];
++	char			bt_bdaddr[18];
++	struct intr_config_hook	bt_hook;
++#endif
+ };
+ 
+ static int uart_pl011_bus_attach(struct uart_softc *);
++#ifdef FDT
++static void uart_pl011_bt_init(struct uart_pl011_softc *);
++#endif
+ static int uart_pl011_bus_detach(struct uart_softc *);
+ static int uart_pl011_bus_flush(struct uart_softc *, int);
+ static int uart_pl011_bus_getsig(struct uart_softc *);
+@@ -424,12 +445,27 @@
+ 	/* Clear interrupts */
+ 	__uart_setreg(bas, UART_ICR, IMSC_MASK_ALL);
+ 
++#ifdef FDT
++	if (IS_FDT && sc->sc_sysdev == NULL)
++		uart_pl011_bt_init(psc);
++#endif
++
+ 	return (0);
+ }
+ 
+ static int
+ uart_pl011_bus_detach(struct uart_softc *sc)
+ {
++#ifdef FDT
++	struct uart_pl011_softc *psc;
++
++	psc = (struct uart_pl011_softc *)sc;
++	if (psc->bt_shutdown != NULL) {
++		(void)gpio_pin_set_active(psc->bt_shutdown, false);
++		gpio_pin_release(psc->bt_shutdown);
++		psc->bt_shutdown = NULL;
++	}
++#endif
+ 
+ 	return (0);
+ }
+@@ -451,6 +487,8 @@
+ static int
+ uart_pl011_bus_ioctl(struct uart_softc *sc, int request, intptr_t data)
+ {
++	struct uart_pl011_softc *psc;
++	uint32_t bit;
+ 	int error;
+ 
+ 	error = 0;
+@@ -461,6 +499,30 @@
+ 	case UART_IOCTL_BAUD:
+ 		*(int*)data = 115200;
+ 		break;
++	case UART_IOCTL_IFLOW:
++	case UART_IOCTL_OFLOW:
++		/*
++		 * Only a UART that was given hardware flow control (one with a
++		 * Bluetooth controller) takes this; the console's lines have no
++		 * RTS/CTS wired.
++		 */
++		if (!sc->sc_hwiflow) {
++			error = EINVAL;
++			break;
++		}
++		psc = (struct uart_pl011_softc *)sc;
++		if (request == UART_IOCTL_IFLOW)
++			bit = CR_RTSEN;
++		else
++			bit = CR_CTSEN;
++		if (data)
++			psc->cr_flow |= bit;
++		else
++			psc->cr_flow &= ~bit;
++		__uart_setreg(&sc->sc_bas, UART_CR,
++		    (__uart_getreg(&sc->sc_bas, UART_CR) &
++		    ~(CR_RTSEN | CR_CTSEN)) | psc->cr_flow);
++		break;
+ 	default:
+ 		error = EINVAL;
+ 		break;
+@@ -509,14 +571,153 @@
+     int stopbits, int parity)
+ {
+ 
++	struct uart_pl011_softc *psc;
++
++	psc = (struct uart_pl011_softc *)sc;
+ 	uart_lock(sc->sc_hwmtx);
+ 	uart_pl011_param(&sc->sc_bas, baudrate, databits, stopbits, parity);
++	/* uart_pl011_param() rewrites CR from scratch. */
++	if (psc->cr_flow != 0)
++		__uart_setreg(&sc->sc_bas, UART_CR,
++		    __uart_getreg(&sc->sc_bas, UART_CR) | psc->cr_flow);
+ 	uart_unlock(sc->sc_hwmtx);
+ 
+ 	return (0);
+ }
+ 
+ #ifdef FDT
++/*
++ * Bluetooth controller on this UART: the Pi 3, Zero 2 W and Pi 4 wire the
++ * Bluetooth core of their Cypress/Broadcom combo chip to the PL011 and
++ * describe it as a "bluetooth" child node with its power pin (BT_ON,
++ * shutdown-gpios), its highest UART speed and the board's address, which the
++ * Pi firmware writes into the tree. The UART gets hardware flow control, so
++ * RTS/CTS keep up at 3 Mbaud, its "default" pins, and BT_ON is driven high
++ * once every device has attached: the firmware GPIO expander that carries it
++ * attaches after this UART. The controller is published under
++ * dev.uart.N.bluetooth for the userland HCI transport (btuart), the same
++ * interface the Pi 5's Bluetooth UART has.
++ */
++
++/* Drive BT_ON. Off first when switching on, so the core restarts clean. */
++static int
++uart_pl011_bt_set_power(struct uart_pl011_softc *psc, int on)
++{
++	int error;
++
++	if (psc->bt_shutdown == NULL)
++		return (ENXIO);
++	error = gpio_pin_setflags(psc->bt_shutdown, GPIO_PIN_OUTPUT);
++	if (error != 0)
++		return (error);
++	if (on) {
++		(void)gpio_pin_set_active(psc->bt_shutdown, false);
++		pause("btoff", hz / 50);		/* 20 ms */
++	}
++	error = gpio_pin_set_active(psc->bt_shutdown, on != 0);
++	if (error != 0)
++		return (error);
++	if (on)
++		pause("bton", hz / 10);		/* the ROM boots in ~50 ms */
++	psc->bt_power = on != 0;
++	return (0);
++}
++
++static int
++uart_pl011_bt_power_sysctl(SYSCTL_HANDLER_ARGS)
++{
++	struct uart_pl011_softc *psc = arg1;
++	int error, on;
++
++	on = psc->bt_power;
++	error = sysctl_handle_int(oidp, &on, 0, req);
++	if (error != 0 || req->newptr == NULL)
++		return (error);
++	return (uart_pl011_bt_set_power(psc, on));
++}
++
++static void
++uart_pl011_bt_hook(void *arg)
++{
++	struct uart_pl011_softc *psc = arg;
++	device_t dev = psc->base.sc_dev;
++	int error;
++
++	config_intrhook_disestablish(&psc->bt_hook);
++	error = gpio_pin_get_by_ofw_property(dev, psc->bt_node,
++	    "shutdown-gpios", &psc->bt_shutdown);
++	if (error != 0) {
++		device_printf(dev, "Bluetooth: no shutdown-gpios pin (%d); "
++		    "the core stays as the firmware left it\n", error);
++		psc->bt_shutdown = NULL;
++		return;
++	}
++	error = uart_pl011_bt_set_power(psc, 1);
++	if (error != 0)
++		device_printf(dev, "Bluetooth: cannot drive BT_ON (%d)\n",
++		    error);
++	else if (bootverbose)
++		device_printf(dev, "Bluetooth core powered\n");
++}
++
++static void
++uart_pl011_bt_init(struct uart_pl011_softc *psc)
++{
++	struct uart_softc *sc = &psc->base;
++	device_t dev = sc->sc_dev;
++	struct sysctl_ctx_list *ctx;
++	struct sysctl_oid *tree;
++	phandle_t node, child;
++	uint8_t a[6];
++
++	node = ofw_bus_get_node(dev);
++	for (child = OF_child(node); child != 0; child = OF_peer(child)) {
++		if (ofw_bus_node_is_compatible(child, "brcm,bcm43438-bt") &&
++		    ofw_bus_node_status_okay(child))
++			break;
++	}
++	if (child == 0)
++		return;
++	psc->bt_node = child;
++	if (OF_getprop(child, "compatible", psc->bt_compat,
++	    sizeof(psc->bt_compat) - 1) <= 0)
++		psc->bt_compat[0] = '\0';
++	if (OF_getencprop(child, "max-speed", &psc->bt_max_speed,
++	    sizeof(psc->bt_max_speed)) <= 0)
++		psc->bt_max_speed = 0;
++	/* Little-endian in the tree; zeros when the firmware left none. */
++	if (OF_getprop(child, "local-bd-address", a, sizeof(a)) ==
++	    sizeof(a) && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) != 0)
++		snprintf(psc->bt_bdaddr, sizeof(psc->bt_bdaddr),
++		    "%02x:%02x:%02x:%02x:%02x:%02x",
++		    a[5], a[4], a[3], a[2], a[1], a[0]);
++
++	/* gpio30-33 as uart0 with CTS/RTS; the firmware leaves them as GPIO. */
++	(void)fdt_pinctrl_configure_by_name(dev, "default");
++	sc->sc_hwiflow = 1;
++	sc->sc_hwoflow = 1;
++
++	ctx = device_get_sysctl_ctx(dev);
++	tree = SYSCTL_ADD_NODE(ctx, SYSCTL_CHILDREN(device_get_sysctl_tree(dev)),
++	    OID_AUTO, "bluetooth", CTLFLAG_RD | CTLFLAG_MPSAFE, NULL,
++	    "Bluetooth controller on this UART");
++	SYSCTL_ADD_STRING(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "compat",
++	    CTLFLAG_RD, psc->bt_compat, 0, "Controller's compatible string");
++	SYSCTL_ADD_U32(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "max_speed",
++	    CTLFLAG_RD, &psc->bt_max_speed, 0, "Highest UART speed, bit/s");
++	SYSCTL_ADD_STRING(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "bdaddr",
++	    CTLFLAG_RD, psc->bt_bdaddr, 0, "Board's Bluetooth address");
++	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "power",
++	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, psc, 0,
++	    uart_pl011_bt_power_sysctl, "I",
++	    "Controller power (BT_ON); 0 then 1 power-cycles it");
++
++	psc->bt_hook.ich_func = uart_pl011_bt_hook;
++	psc->bt_hook.ich_arg = psc;
++	if (config_intrhook_establish(&psc->bt_hook) != 0)
++		uart_pl011_bt_hook(psc);
++}
++
+ static int
+ uart_pl011_bus_hwrev_fdt(struct uart_softc *sc)
+ {

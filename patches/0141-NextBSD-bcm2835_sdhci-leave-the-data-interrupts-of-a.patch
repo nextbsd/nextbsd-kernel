@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:47:02 +0100
+Subject: [PATCH 2/2] NextBSD: bcm2835_sdhci: leave the data interrupts of
+ a running DMA to the DMA handler
+
+SD card reads on the Raspberry Pi 4 (sdhci_bcm1, the SD slot) timed out in
+the middle of a multi-block transfer, with buffer read enable set and
+nothing left to signal it, while the WLAN controller was being probed at the
+same time. The BCM2711 routes both SD host controllers to one GIC line, so
+each controller's handler runs for the other's interrupts. While a DMA is in
+flight bcm2835_sdhci keeps the data interrupts off that line, but the status
+bits still latch as the next block arrives, and sdhci_generic_intr() took
+the latched bit of a foreign interrupt for a new transfer request: it
+acknowledged it and started a second DMA over the running one, so the block
+was lost.
+
+Return from the handler without touching the controller when a DMA is
+running and only data bits are set; bcm_sdhci_dma_intr() reads them when the
+DMA is done. Errors still go to sdhci_generic_intr().
+---
+ sys/arm/broadcom/bcm2835/bcm2835_sdhci.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/sys/arm/broadcom/bcm2835/bcm2835_sdhci.c b/sys/arm/broadcom/bcm2835/bcm2835_sdhci.c
+index 79906ed..3e148e3 100644
+--- a/sys/arm/broadcom/bcm2835/bcm2835_sdhci.c
++++ b/sys/arm/broadcom/bcm2835/bcm2835_sdhci.c
+@@ -178,6 +178,7 @@ static int bcm_sdhci_probe(device_t);
+ static int bcm_sdhci_attach(device_t);
+ static int bcm_sdhci_detach(device_t);
+ static void bcm_sdhci_intr(void *);
++static uint32_t bcm_sdhci_read_4(device_t, struct sdhci_slot *, bus_size_t);
+ 
+ static int bcm_sdhci_get_ro(device_t, device_t);
+ static void bcm_sdhci_dma_intr(int ch, void *arg);
+@@ -386,8 +387,29 @@ static void
+ bcm_sdhci_intr(void *arg)
+ {
+ 	struct bcm_sdhci_softc *sc = arg;
++	struct sdhci_slot *slot = &sc->sc_slot;
++	uint32_t status;
++
++	/*
++	 * The BCM2711 wires both SD host controllers to one GIC line, so this
++	 * handler also runs for the other controller's interrupts.  While a DMA
++	 * transfer is in flight the data bits are kept off that line, but they
++	 * still latch in the status register as the next block arrives, and
++	 * sdhci_generic_intr() would take them for a new transfer request and
++	 * start a second DMA over the running one.  They belong to
++	 * bcm_sdhci_dma_intr(), which reads them when the DMA is done.
++	 */
++	mtx_lock(&slot->mtx);
++	if (sc->dmamap_seg_count != 0) {
++		status = bcm_sdhci_read_4(sc->sc_dev, slot, SDHCI_INT_STATUS);
++		if ((status & ~DATA_XFER_MASK) == 0) {
++			mtx_unlock(&slot->mtx);
++			return;
++		}
++	}
++	mtx_unlock(&slot->mtx);
+ 
+-	sdhci_generic_intr(&sc->sc_slot);
++	sdhci_generic_intr(slot);
+ }
+ 
+ static int
+-- 
+2.47.3
+

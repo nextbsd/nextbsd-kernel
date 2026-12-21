@@ -1,0 +1,92 @@
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:50:00 +0100
+Subject: [PATCH] NextBSD: uart_pl011: finish short writes so the Bluetooth controller gets every command
+
+The PL011 raises its TX interrupt only when the FIFO drains through the
+trigger level, so a write of a few bytes never raises it. The driver
+marks the UART busy after each write and only that interrupt clears it,
+so after the first short write (the 4-byte HCI_Reset of the Pi 4's
+Bluetooth controller) nothing was ever sent again: the controller
+answered the first command and every later one stayed in the tty queue.
+
+A 1 ms timer now clears the busy state once FR shows the TX FIFO empty,
+as Linux's pl011 does by polling for it.
+---
+diff --git a/sys/dev/uart/uart_dev_pl011.c b/sys/dev/uart/uart_dev_pl011.c
+--- a/sys/dev/uart/uart_dev_pl011.c
++++ b/sys/dev/uart/uart_dev_pl011.c
+@@ -33,6 +33,7 @@
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/bus.h>
++#include <sys/callout.h>
+ #include <sys/gpio.h>
+ #include <sys/sysctl.h>
+ 
+@@ -345,6 +346,7 @@ struct uart_pl011_softc {
+ 	struct uart_softc	base;
+ 	uint16_t		imsc; /* Interrupt mask */
+ 	uint32_t		cr_flow; /* CR_RTSEN/CR_CTSEN kept across param */
++	struct callout		tx_co;	/* reports an emptied TX FIFO */
+ #ifdef FDT
+ 	/* A Bluetooth controller described as a child node (Pi 3, Zero 2, Pi 4). */
+ 	phandle_t		bt_node;
+@@ -438,6 +440,8 @@ uart_pl011_bus_attach(struct uart_softc *sc)
+ 	psc = (struct uart_pl011_softc *)sc;
+ 	bas = &sc->sc_bas;
+ 
++	callout_init(&psc->tx_co, 1);
++
+ 	/* Enable interrupts */
+ 	psc->imsc = (UART_RXREADY | RIS_RTIM | UART_TXEMPTY);
+ 	__uart_setreg(bas, UART_IMSC, psc->imsc);
+@@ -460,6 +464,7 @@ uart_pl011_bus_detach(struct uart_softc *sc)
+ 	struct uart_pl011_softc *psc;
+ 
+ 	psc = (struct uart_pl011_softc *)sc;
++	callout_drain(&psc->tx_co);
+ 	if (psc->bt_shutdown != NULL) {
+ 		(void)gpio_pin_set_active(psc->bt_shutdown, false);
+ 		gpio_pin_release(psc->bt_shutdown);
+@@ -817,6 +822,33 @@ uart_pl011_bus_setsig(struct uart_softc *sc, int sig)
+ 	return (0);
+ }
+ 
++/*
++ * Backs up the TX interrupt, which a write of a few bytes never raises:
++ * without it sc_txbusy stays set and every later write waits forever.
++ */
++static void
++uart_pl011_tx_poll(void *arg)
++{
++	struct uart_softc *sc;
++	struct uart_pl011_softc *psc;
++	bool empty;
++
++	sc = arg;
++	psc = (struct uart_pl011_softc *)sc;
++	if (!sc->sc_txbusy)
++		return;
++	uart_lock(sc->sc_hwmtx);
++	empty = (__uart_getreg(&sc->sc_bas, UART_FR) & FR_TXFE) != 0;
++	if (empty && sc->sc_txbusy) {
++		sc->sc_txbusy = 0;
++		uart_sched_softih(sc, SER_INT_TXIDLE);
++	}
++	uart_unlock(sc->sc_hwmtx);
++	if (!empty)
++		callout_reset_sbt(&psc->tx_co, SBT_1MS, 0,
++		    uart_pl011_tx_poll, sc, 0);
++}
++
+ static int
+ uart_pl011_bus_transmit(struct uart_softc *sc)
+ {
+@@ -836,6 +868,7 @@ uart_pl011_bus_transmit(struct uart_softc *sc)
+ 	/* Mark busy and enable TX interrupt */
+ 	sc->sc_txbusy = 1;
+ 	__uart_setreg(bas, UART_IMSC, psc->imsc);
++	callout_reset_sbt(&psc->tx_co, SBT_1MS, 0, uart_pl011_tx_poll, sc, 0);
+ 
+ 	uart_unlock(sc->sc_hwmtx);
+ 
