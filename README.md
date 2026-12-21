@@ -69,21 +69,23 @@ A new push to a PR cancels that PR's previous run. Runs on `main` queue.
 ## Kernel version and kext ABI
 
 The kernel version is a fixed, Darwin-style release kept in `abi/ABI`
-(`version 27.0.0`), not a build stamp (#376). `ci/prepare-src.sh` writes it
+(`version 27.1.0`), not a build stamp (#376). `ci/prepare-src.sh` writes it
 into `newvers.sh`, so:
 
 ```
-kern.osrelease (uname -r)  27.0.0
-kern.version   (uname -v)  NextBSD Kernel Version 27.0.0: <date>; root:nextbsd-kernel-<shortsha>~<attempt>/RELEASE_<ARCH>
+kern.osrelease (uname -r)  27.1.0
+kern.version   (uname -v)  NextBSD Kernel Version 27.1.0: <date>; root:nextbsd-kernel-<shortsha>~<attempt>/RELEASE_<ARCH>
 ```
 
 `<shortsha>` is this repo's commit, `<attempt>` the CI run attempt, and
 `<ARCH>` is `X86_64`, `ARM64`, or `ARM64_BCM2712` for NEXTBSD-RPI5.
 `kern.ostype` stays `NextBSD` and `REVISION` is unchanged.
 
-`ci/prepare-src.sh` also sets `__FreeBSD_version` in `sys/sys/param.h` to
-**2700000**, so `kern.osreldate` is 2700000. The world builds with the same
-value (nextbsd-freebsd-compat). The kernel and its kexts must agree on it:
+`ci/prepare-src.sh` also sets `__FreeBSD_version` in `sys/sys/param.h` from
+the same version, major×100000 + minor×1000 + patch×10: **2701000** for
+27.1.0, so `kern.osreldate` is 2701000. The world builds with the same value
+(nextbsd-freebsd-compat's `NEXTBSD_VERSION`), and nextbsd-pkg fails a build
+whose world and kernel disagree. The kernel and its kexts must agree on it:
 each kext's `MODULE_KERNEL_MAXVER` is `roundup(__FreeBSD_version, 100000) - 1`,
 so a kext built at 1501000 refuses this kernel. The kext builds run
 `prepare-src.sh` too, so they get the same value. The source is still the
@@ -91,7 +93,7 @@ releng/15.1 API and the toolchain triple stays `*-freebsd15.1`. Patch `0075`
 keeps `gone_in()` comparing against 15, so its "To be removed in FreeBSD N"
 notices and `debug.obsolete_panic` behave as on releng/15.1.
 
-Because 2700000 passes every FreeBSD "16 or newer" test, a `__FreeBSD_version`
+Because 27xxxxx passes every FreeBSD "16 or newer" test, a `__FreeBSD_version`
 gate that picks an API can take a path releng/15.1 doesn't have. Each such
 gate is fixed with a source patch that keeps the releng/15.1 code (no
 build-time defines), as the world and drm-kmod do: `patches/0106` (OpenZFS's
@@ -102,22 +104,26 @@ pinned, and the steps for moving to 15.2 or 16.0.
 
 The scheme:
 
-- `27` is the major release while NextBSD is based on releng/15.1; the next
-  base is 28.0.0.
-- `27.0` (major.minor) is the **kext ABI version**. It goes to 27.1.0, 27.2.0…
-  when the ABI that kexts build against changes.
-- A patch release (27.0.x) is a kernel change that keeps the ABI.
+- `27` is the major release while NextBSD is based on FreeBSD 15; FreeBSD
+  16.0 is NextBSD 28.0.0.
+- The minor goes up with each FreeBSD point release (27.1.0, and later 27.1.0
+  on releng/15.2, 27.2.0 on 15.3) and whenever the kext ABI changes, so
+  Continuous is always numbered above Beta. See the wiki's
+  [Minor version bump](https://github.com/nextbsd/nextbsd/wiki/Minor-Version-Bump).
+- `27.1` (major.minor) is the **kext ABI version**: kexts built for 27.0
+  refuse a 27.1 kernel, and the other way round.
+- A patch release (27.1.x) is a kernel change that keeps the ABI.
 
 The version is set by hand in `abi/ABI`. It is bumped when the maintainer
 decides the ABI kexts build against has changed; no build changes it. The
-kernel SDK carries it as `KERNEL-VERSION` (27.0.0) and `KERNEL-ABI-VERSION`
-(27.0), and `continuous` publishes both as assets and lists them in the
+kernel SDK carries it as `KERNEL-VERSION` (27.1.0) and `KERNEL-ABI-VERSION`
+(27.1), and `continuous` publishes both as assets and lists them in the
 release notes.
 
 ## KERNEL-BUILD-ID
 
 `KERNEL-BUILD-ID` holds the **kext ABI version**, major.minor of `abi/ABI`
-(`27.0`), #376. Each build stamps it into `sys/NEXTBSD/KERNEL-BUILD-ID` in its
+(`27.1`), #376. Each build stamps it into `sys/NEXTBSD/KERNEL-BUILD-ID` in its
 obj tree, so it is in both `nextbsd-kernel-<arch>.tar.gz` and
 `kernel-sdk-<arch>.tar.gz`, and publishes it as the `KERNEL-BUILD-ID` release
 asset; it always equals `KERNEL-ABI-VERSION`. Both arches and NEXTBSD-RPI5

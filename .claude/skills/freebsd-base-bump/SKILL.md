@@ -8,10 +8,11 @@ description: Moving NextBSD to a new FreeBSD base (releng/15.1 to 15.2, 16.0, ..
 ## The one thing to internalise
 
 NextBSD's `__FreeBSD_version` is **its own release, not the FreeBSD API it
-builds on**. Today it is **2700000** (NextBSD 27.0.0) while the source is
-**releng/15.1** (FreeBSD's own value: 1501000). nextbsd-kernel#376/#378 and
-nextbsd-freebsd-compat#66 set it; `ci/prepare-src.sh` rewrites it in
-`sys/sys/param.h`, and the world sets the same value.
+builds on**. Today it is **2701000** (NextBSD 27.1.0) while the source is
+**releng/15.1** (FreeBSD's own value: 1501000). `ci/prepare-src.sh` works it
+out from `abi/ABI` (major×100000 + minor×1000 + patch×10) and rewrites it in
+`sys/sys/param.h`; the world sets the same value from nextbsd-freebsd-compat's
+`NEXTBSD_VERSION`, and nextbsd-pkg fails a build where the two disagree.
 
 FreeBSD code uses `__FreeBSD_version` as an **API** test: `>= 1600010` means
 "FreeBSD 16's API is here". 2700000 passes every such test, so NextBSD takes
@@ -43,9 +44,12 @@ compile some files twice (nvpair.c is kernel `0106` = world `0002`).
 
 ## Versioning decision first
 
-The kernel README's scheme: `27` is the major while the base is releng/15.1,
-and **the next base is 28.0.0**. A new base therefore means deciding, before
-any edit:
+The scheme (decided 2026-12-20, nextbsd/nextbsd#794): `27` is the major for
+FreeBSD 15. **A FreeBSD point release is a NextBSD minor** (15.2 and 15.3 come
+with 27.x.0 bumps), so Continuous on the new base is always numbered above
+Beta on the old one; the pkg ABI stays `NextBSD:27`. The steps for a minor
+bump are on the wiki: [Minor version bump](https://github.com/nextbsd/nextbsd/wiki/Minor-Version-Bump).
+**FreeBSD 16.0 is NextBSD 28.0.0**, which means deciding, before any edit:
 
 - NextBSD major: 28 (`__FreeBSD_version` 2800000, `abi/ABI` 28.0.0, kext ABI
   28.0, contrib map `28) OSMAJOR=… OSMINOR=…`).
