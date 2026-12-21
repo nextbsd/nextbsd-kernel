@@ -134,3 +134,4 @@
 0147-NextBSD-sdda-SD-command-queueing-for-A2-cards.patch
 0148-NextBSD-uart-a-bad-received-byte-no-longer-spoils-the-rest-of-its-batch.patch
 0149-NextBSD-rp1_uart-the-Pi-5-s-GPIO14-15-UART-works-and-can-be-a-console.patch
+0150-NextBSD-arm64-the-whole-Raspberry-Pi-cmdline-reaches-the-kernel.patch
