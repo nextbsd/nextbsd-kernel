@@ -89,7 +89,7 @@ whose world and kernel disagree. The kernel and its kexts must agree on it:
 each kext's `MODULE_KERNEL_MAXVER` is `roundup(__FreeBSD_version, 100000) - 1`,
 so a kext built at 1501000 refuses this kernel. The kext builds run
 `prepare-src.sh` too, so they get the same value. The source is still the
-releng/15.2 API and the toolchain triple stays `*-freebsd15.2`. Patch `0075`
+releng/15.2 API and the toolchain triple stays `*-freebsd15.1`. Patch `0075`
 keeps `gone_in()` comparing against 15, so its "To be removed in FreeBSD N"
 notices and `debug.obsolete_panic` behave as on releng/15.2.
 

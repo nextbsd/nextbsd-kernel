@@ -35,13 +35,37 @@ compile some files twice (nvpair.c is kernel `0106` = world `0002`).
 | Repo | What to change |
 |---|---|
 | nextbsd/freebsd-src (fork of freebsd/freebsd-src) | `sync-fork.yml` syncs every branch in its matrix (the old one stays for Beta); add the new `releng/X.Y`, and move `CHAIN_BRANCH` to it: only that branch starts main's chain (`force` starts it by hand) |
-| nextbsd-toolchain | `FREEBSD_BRANCH` in `.github/workflows/build-toolchain.yml` **and** the `ARG FREEBSD_BRANCH` in both Dockerfiles (bakes `/usr/src` into the image: the kernel and world build from it, so a 15.2 image must publish before a kernel or world PR on 15.2 can build). If the new base brings a new LLVM (`lib/clang/include/llvm/Config/llvm-config.h`; 15.2 went 19.1.7 → 21.1.8), move `llvm/source.env`, `mesa-clc/` (SPIRV-LLVM-Translator matches the LLVM major), the `llvm-19` paths, `llvm-static/` and `ondevice/` (their `*-freebsdX.Y` triples and `CMAKE_SYSTEM_VERSION`) |
-| nextbsd-mesa | `LLVM_STATIC_TAG` (the toolchain's `llvm-static-<version>` release) when LLVM moves |
+| nextbsd-toolchain | `FREEBSD_BRANCH` in `.github/workflows/build-toolchain.yml` **and** the `ARG FREEBSD_BRANCH` in both Dockerfiles (bakes `/usr/src` into the image: the kernel and world build from it, so a 15.2 image must publish before a kernel or world PR on 15.2 can build). **Not** `llvm/source.env`: see "The compiler is LTS" below |
 | nextbsd-kernel (this repo) | `FREEBSD_BRANCH` in `.github/workflows/build.yml`; `abi/ABI` (`ci/prepare-src.sh` derives `__FreeBSD_version` from it); README's version section |
 | nextbsd-freebsd-compat (world) | `FREEBSD_BRANCH` and the `__FreeBSD_version` step in `.github/workflows/build.yml`; `patches/series` |
 | nextbsd-kernel-extensions, -graphics, -audio, -nvidia | rebuild against the new kernel SDK; graphics: `DRM_KMOD_REF` (the drm-kmod branch matching the base) and `graphics/drm-kmod-patches/`. Note: graphics' `FREEBSD_BRANCH` still reads `releng/15.0`; check what it is used for before trusting it |
 | nextbsd-contrib | `build-contrib.sh`: the `case "$SYS_MAJOR"` map from NextBSD major to the triple's FreeBSD release (`27) OSMAJOR=15; OSMINOR=1`). An unmapped major fails on purpose |
 | nextbsd-pkg | the FreeBSD VM `release:` (twice in `.github/workflows/build.yml`, for pkg-static); the `NextBSD:<major>:<arch>` ABI it stamps (only if the NextBSD major changes; see below). Nothing to change for `SystemVersion.plist`'s `FreeBSDRelease` (`sw_vers -freebsdRelease`, nextbsd/nextbsd#793): `scripts/build.sh` reads it from the compat world's `bin/freebsd-version`, so it follows the world's `FREEBSD_BRANCH` in the same build, and `install-test.sh` fails if they differ. Check that the new packages say the new release; Server's jails take it as their target base |
+
+## The compiler is LTS
+
+NextBSD treats its compiler like an LTS distribution does: **clang/lld 19.1.7
+for all of NextBSD 27.x (FreeBSD 15.x)**, whatever LLVM a FreeBSD point
+release imports. releng/15.2 imports LLVM 21.1.8; NextBSD stays on 19.1.7.
+The next LLVM comes with FreeBSD 16.0 (NextBSD 28.0). Decided by the
+maintainer on 2026-12-21.
+
+- Don't touch nextbsd-toolchain's `llvm/source.env`, `mesa-clc/`,
+  `llvm-static/`, the `llvm-19` paths, or nextbsd-mesa's `LLVM_STATIC_TAG`
+  on a point-release move. The toolchain and on-device triples stay
+  `*-freebsd15.1` (only `__FreeBSD__`, the major, matters to them).
+- It works because NextBSD's base ships no compiler (`WITHOUT_TOOLCHAIN`):
+  the only clang is the one nextbsd-toolchain builds from its own pin. Base
+  only provides headers and libraries, and 15.2's libc++ supports Clang 19
+  and later. FreeBSD's own CI cross-builds 15.2 with older clangs too.
+- At each point release, check that this still holds: libc++'s minimum
+  compiler (`contrib/llvm-project/libcxx/include/__configuration/compiler.h`,
+  `_LIBCPP_CLANG_VER`), and that kernel and world build with the pinned
+  clang. If a 15.x release ever needs a newer compiler, stop and ask the
+  maintainer; never bump LLVM as a side effect of a base move.
+- At 16.0, the LLVM move is planned with the major bump. Everything built
+  with the toolchain's clang (GNUstep, the WebKit SDK and its ccache, Mesa
+  and its static LLVM, the on-device clang package) moves with it.
 
 ## Versioning decision first
 
@@ -102,9 +126,9 @@ drm-kmod.
 ## Step by step
 
 1. **Decide** the NextBSD major and the pkg ABI plan (above).
-2. **Toolchain**: bump `FREEBSD_BRANCH` in nextbsd-toolchain; the image's
-   triple becomes `*-freebsdX.Y`. Update nextbsd-contrib's major map in the
-   same round.
+2. **Toolchain**: bump `FREEBSD_BRANCH` in nextbsd-toolchain (workflow and
+   both Dockerfiles), and nothing about LLVM within a major (see "The
+   compiler is LTS"). Update nextbsd-contrib's major map in the same round.
 3. **Kernel** (this repo): bump `FREEBSD_BRANCH`, `FBSD_VERSION`, `abi/ABI`.
    Rebase `patches/`: every patch must still `git apply` (prepare-src.sh fails
    on the first that doesn't). The method, the kinds of breakage and every
