@@ -41,7 +41,8 @@
  *                             never clear. Unlike xnu, the geometry is taken
  *                             from the new record too: a NextBSD fbdev
  *                             buffer need not match the firmware mode.
- *   kPERefreshBootGraphics    repaint background, logo and spinner frame
+ *   kPERefreshBootGraphics    repaint background, logo and, once it is
+ *                             turning, the spinner frame
  *
  * Splash. Background, the NextBSD cube and the spinner, laid out as
  * <sys/nbsd_boot_video.h> specifies, so it is pixel-identical to what the
@@ -124,6 +125,12 @@ static bool gc_paused_progress;
 static u_int gc_pause_depth;		/* nested kPEDisableScreen, under the lock */
 static volatile u_int vc_flush_busy;	/* backend flushes in flight */
 static bool vc_progress_enable;
+/*
+ * The spinner has drawn a step of its own, so it is visibly turning. Until
+ * then a repaint shows the logo alone: a spinner frame that stands still
+ * while the callouts are not running yet reads as a hang, not as progress.
+ */
+static bool vc_spinning;
 static bool vc_released;
 static u_int vc_progress_step;
 static volatile int vc_text_disabled;
@@ -401,7 +408,8 @@ vc_paint_boot_graphics(struct fb_info *fb)
 	flush = NULL;
 	VC_LOCK();
 	step = vc_progress_step;
-	if (!vc_panicked && (fb->fb_flags & FB_FLAG_NOWRITE) == 0)
+	if (vc_spinning && vc_progress_enable && !vc_panicked &&
+	    (fb->fb_flags & FB_FLAG_NOWRITE) == 0)
 		vc_draw_spinner(fb, &f, &g, step, lut);
 	if (vc_flush != NULL && vc_flush_fb == fb) {
 		flush = vc_flush;
@@ -466,6 +474,7 @@ vc_progress_task(void *arg __unused)
 		vc_progress_step = (vc_progress_step + 1) % VC_SPIN_FRAMES;
 		vc_draw_spinner(vc_fb, &vc_fmt_cur, &vc_geom_cur,
 		    vc_progress_step, vc_lut);
+		vc_spinning = true;
 		fb = vc_fb;
 		g = vc_geom_cur;
 		if (vc_flush_fb == fb && vc_flush != NULL) {
