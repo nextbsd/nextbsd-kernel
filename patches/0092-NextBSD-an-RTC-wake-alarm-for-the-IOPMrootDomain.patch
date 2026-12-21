@@ -43,7 +43,7 @@ Carried out-of-tree for NextBSD.
  4 files changed, 204 insertions(+), 8 deletions(-)
 
 diff --git a/sys/dev/acpica/acpi.c b/sys/dev/acpica/acpi.c
-index bbcdc08..8676de4 100644
+index 03bff68a6..29c0f9f8d 100644
 --- a/sys/dev/acpica/acpi.c
 +++ b/sys/dev/acpica/acpi.c
 @@ -349,6 +349,13 @@ static struct evdev_dev *acpi_fixed_button_evdev[2];
@@ -60,7 +60,7 @@ index bbcdc08..8676de4 100644
  int acpi_susp_bounce;
  SYSCTL_INT(_debug_acpi, OID_AUTO, suspend_bounce, CTLFLAG_RW,
      &acpi_susp_bounce, 0, "Don't actually suspend, just test devices.");
-@@ -3566,7 +3573,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, int state)
+@@ -3583,7 +3590,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, int state)
  {
      register_t intr;
      ACPI_STATUS status;
@@ -69,7 +69,7 @@ index bbcdc08..8676de4 100644
      enum acpi_sleep_state slp_state;
      acpi_sleep_listener_t *listener;
      void *listener_arg;
-@@ -3624,6 +3631,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, int state)
+@@ -3641,6 +3648,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, int state)
  
      slp_state = ACPI_SS_NONE;
      acpi_wake_power_button = 0;
@@ -77,7 +77,7 @@ index bbcdc08..8676de4 100644
  
      sc->acpi_sstate = state;
  
-@@ -3684,19 +3692,30 @@ acpi_EnterSleepState(struct acpi_softc *sc, int state)
+@@ -3701,19 +3709,30 @@ acpi_EnterSleepState(struct acpi_softc *sc, int state)
  	     * Clearing of power button status after wakeup is mandated
  	     * by ACPI specification in section "Fixed Power Button".
  	     *
@@ -113,7 +113,7 @@ index bbcdc08..8676de4 100644
  	}
  
  	intr_restore(intr);
-@@ -4251,6 +4270,17 @@ acpi_woke_by_power_button(void)
+@@ -4268,6 +4287,17 @@ acpi_woke_by_power_button(void)
      return (acpi_wake_power_button);
  }
  
@@ -132,10 +132,10 @@ index bbcdc08..8676de4 100644
   * XXX This static buffer is suboptimal.  There is no locking so only
   * use this for single-threaded callers.
 diff --git a/sys/dev/acpica/acpivar.h b/sys/dev/acpica/acpivar.h
-index 4221455..c7dffa7 100644
+index 037c9e993..a5130d1de 100644
 --- a/sys/dev/acpica/acpivar.h
 +++ b/sys/dev/acpica/acpivar.h
-@@ -494,6 +494,7 @@ UINT32		acpi_event_power_button_wake(void *context);
+@@ -496,6 +496,7 @@ UINT32		acpi_event_power_button_wake(void *context);
  UINT32		acpi_event_sleep_button_sleep(void *context);
  UINT32		acpi_event_sleep_button_wake(void *context);
  int		acpi_woke_by_power_button(void);
@@ -144,7 +144,7 @@ index 4221455..c7dffa7 100644
  #define ACPI_EVENT_PRI_FIRST      0
  #define ACPI_EVENT_PRI_DEFAULT    10000
 diff --git a/sys/isa/rtc.h b/sys/isa/rtc.h
-index ff6195a..cca07c2 100644
+index ff6195aed..cca07c221 100644
 --- a/sys/isa/rtc.h
 +++ b/sys/isa/rtc.h
 @@ -116,6 +116,10 @@ extern	int atrtcclock_disable;
@@ -159,7 +159,7 @@ index ff6195a..cca07c2 100644
  
  #endif /* _I386_ISA_RTC_H_ */
 diff --git a/sys/x86/isa/atrtc.c b/sys/x86/isa/atrtc.c
-index 63f41d8..647a5aa 100644
+index 63f41d866..647a5aaaa 100644
 --- a/sys/x86/isa/atrtc.c
 +++ b/sys/x86/isa/atrtc.c
 @@ -164,8 +164,8 @@ static void
@@ -366,6 +366,3 @@ index 63f41d8..647a5aa 100644
  	(void)atrtc_unreg_acpi_cmos_handler(dev);
  	return (0);
  }
--- 
-2.54.0 (Apple Git-157)
-

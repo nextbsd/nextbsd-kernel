@@ -29,7 +29,7 @@ ci/
 
 ZFS is compiled into the kernel (`options ZFS` in `config/NEXTBSD`) on amd64,
 arm64 and NEXTBSD-RPI5. It is FreeBSD's own OpenZFS, the copy in the
-releng/15.1 tree this kernel builds (`sys/contrib/openzfs`), unmodified: no
+releng/15.2 tree this kernel builds (`sys/contrib/openzfs`), unmodified: no
 fork, no OpenZFS from elsewhere, no `zfs.ko` and no kext. The world's
 `/sbin/zfs` and `/sbin/zpool` come from the same source. Root stays UFS
 (`ROOTDEVNAME`), and the swap-file and dump-file pagers stay UFS-only.
@@ -54,7 +54,7 @@ script, not in a workflow step.
 - `repository_dispatch: toolchain-updated`: a chain run. It uses the
   SHA-pinned toolchain image and, after publishing, **dispatches
   `kernel-updated` to nextbsd-kernel-extensions and nextbsd-kernel-extensions-graphics**. The chain starts at
-  freebsd-src's daily sync when `releng/15.1` moves, or by hand with
+  freebsd-src's daily sync when `releng/15.2` moves, or by hand with
   freebsd-src's `Sync Fork` workflow and `force` checked.
 - `push` to `main` touching `patches/`, `config/`, `src-overlay/`, `abi/`, `ci/` or the
   workflow: rebuilds and publishes the kernel on the `<arch>-latest` image. It
@@ -89,13 +89,13 @@ whose world and kernel disagree. The kernel and its kexts must agree on it:
 each kext's `MODULE_KERNEL_MAXVER` is `roundup(__FreeBSD_version, 100000) - 1`,
 so a kext built at 1501000 refuses this kernel. The kext builds run
 `prepare-src.sh` too, so they get the same value. The source is still the
-releng/15.1 API and the toolchain triple stays `*-freebsd15.1`. Patch `0075`
+releng/15.2 API and the toolchain triple stays `*-freebsd15.1`. Patch `0075`
 keeps `gone_in()` comparing against 15, so its "To be removed in FreeBSD N"
-notices and `debug.obsolete_panic` behave as on releng/15.1.
+notices and `debug.obsolete_panic` behave as on releng/15.2.
 
 Because 27xxxxx passes every FreeBSD "16 or newer" test, a `__FreeBSD_version`
-gate that picks an API can take a path releng/15.1 doesn't have. Each such
-gate is fixed with a source patch that keeps the releng/15.1 code (no
+gate that picks an API can take a path releng/15.2 doesn't have. Each such
+gate is fixed with a source patch that keeps the releng/15.2 code (no
 build-time defines), as the world and drm-kmod do: `patches/0106` (OpenZFS's
 nvpair.c) is the kernel's. The Claude Code skill
 [`.claude/skills/freebsd-base-bump`](.claude/skills/freebsd-base-bump/SKILL.md)

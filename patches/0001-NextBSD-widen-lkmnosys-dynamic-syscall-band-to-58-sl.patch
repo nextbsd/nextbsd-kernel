@@ -1,4 +1,4 @@
-From 1ba4633f09c1cb9656f0c145ee90af81b3d0845e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: pkgdemon <jpm820@gmail.com>
 Date: Wed, 3 Jun 2026 15:09:50 -0500
 Subject: [PATCH] NextBSD: widen lkmnosys dynamic syscall band to 58 slots for
@@ -11,26 +11,25 @@ The generated companions (init_sysent.c, sys/sys/syscall.h, sysproto.h,
 syscalls.c, systrace_args.c, syscall.mk) are regenerated at build time via
 'make sysent' (see the build workflow's regenerate step).
 ---
- sys/kern/syscalls.master | 55 +++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 55 insertions(+)
+ sys/kern/syscalls.master | 56 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
 
 diff --git a/sys/kern/syscalls.master b/sys/kern/syscalls.master
-index 6856a09..dfc250b 100644
+index 0ff92940b..1ec587013 100644
 --- a/sys/kern/syscalls.master
 +++ b/sys/kern/syscalls.master
-@@ -3422,4 +3422,59 @@
- 		    int flags
- 		);
+@@ -3446,3 +3446,59 @@
  	}
+ 
+ ; vim: syntax=off
 +; NextBSD: widened loadable-syscall band for mach.ko. The stock 10
 +; lkmnosys slots (210-219) are exhausted by the Mach trap set; these
 +; give mach.ko room to register each Mach trap as its own syscall and
 +; retire the single-slot multiplexor. Tail-appended (ABI-additive).
-+; Band starts at 603 to clear FreeBSD 15.1 base syscalls 599-602
-+; (kexec_load/pdrfork/pdwait/renameat2).
-+603	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
-+604	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
-+605	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
++; mach.ko takes free slots dynamically and publishes each number as
++; sysctl mach.syscall.<name>, so the band can move with the base.
++; Band starts at 606 to clear FreeBSD 15.2 base syscalls 603-605
++; (pdopenpid/pddupfd/pdptrace).
 +606	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 +607	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 +608	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
@@ -76,8 +75,6 @@ index 6856a09..dfc250b 100644
 +648	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 +649	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 +650	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
-+
- ; vim: syntax=off
--- 
-2.50.1 (Apple Git-155)
-
++651	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
++652	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
++653	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int

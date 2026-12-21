@@ -1,4 +1,4 @@
-From 3c4d6cf0e5feb8963eccc87f1d128fcbf143dd7b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: pkgdemon <pkgdemonteam@gmail.com>
 Date: Fri, 27 Nov 2026 20:51:54 -0600
 Subject: [PATCH] NextBSD: an ostype jail parameter, so FreeBSD jails say
@@ -37,10 +37,10 @@ nextbsd/nextbsd-kernel#440
  3 files changed, 58 insertions(+), 3 deletions(-)
 
 diff --git a/sys/kern/kern_jail.c b/sys/kern/kern_jail.c
-index dd420f8..cb6167b 100644
+index 522b2306c..b5c3eebbd 100644
 --- a/sys/kern/kern_jail.c
 +++ b/sys/kern/kern_jail.c
-@@ -280,6 +280,7 @@ prison0_init(void)
+@@ -293,6 +293,7 @@ prison0_init(void)
  	prison0.pr_cpuset = cpuset_ref(thread0.td_cpuset);
  	prison0.pr_osreldate = osreldate;
  	strlcpy(prison0.pr_osrelease, osrelease, sizeof(prison0.pr_osrelease));
@@ -48,7 +48,7 @@ index dd420f8..cb6167b 100644
  
  	/* If we have a preloaded hostuuid, use it. */
  	file = preload_search_by_type(PRISON0_HOSTUUID_MODULE);
-@@ -1009,7 +1010,7 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
+@@ -1022,7 +1023,7 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
  	struct ucred *jdcred;
  	struct vnode *root;
  	char *domain, *errmsg, *host, *name, *namelc, *p, *path, *uuid;
@@ -57,7 +57,7 @@ index dd420f8..cb6167b 100644
  	struct bool_flags *bf;
  	struct jailsys_flags *jsf;
  #if defined(INET) || defined(INET6)
-@@ -1432,6 +1433,31 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
+@@ -1453,6 +1454,31 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
  		}
  	}
  
@@ -86,10 +86,10 @@ index dd420f8..cb6167b 100644
 +		}
 +	}
 +
- 	error = vfs_copyopt(opts, "osreldate", &osreldt, sizeof(osreldt));
+ 	error = vfs_copyopt(opts, JAIL_PARAM_OSRELDATE, &osreldt, sizeof(osreldt));
  	if (error == ENOENT)
  		osreldt = 0;
-@@ -1808,6 +1834,12 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
+@@ -1829,6 +1855,12 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
  		else
  			strlcpy(pr->pr_osrelease, osrelstr,
  			    sizeof(pr->pr_osrelease));
@@ -102,17 +102,17 @@ index dd420f8..cb6167b 100644
  
  #ifdef VIMAGE
  		/*
-@@ -2774,6 +2806,9 @@ kern_jail_get(struct thread *td, struct uio *optuio, int flags)
+@@ -2800,6 +2832,9 @@ kern_jail_get(struct thread *td, struct uio *optuio, int flags)
  	if (error != 0 && error != ENOENT)
  		goto done;
- 	error = vfs_setopts(opts, "osrelease", pr->pr_osrelease);
+ 	error = vfs_setopts(opts, JAIL_PARAM_OSRELEASE, pr->pr_osrelease);
 +	if (error != 0 && error != ENOENT)
 +		goto done;
 +	error = vfs_setopts(opts, "ostype", pr->pr_ostype);
  	if (error != 0 && error != ENOENT)
  		goto done;
  
-@@ -4981,6 +5016,8 @@ SYSCTL_JAIL_PARAM(, osreldate, CTLTYPE_INT | CTLFLAG_RDTUN, "I",
+@@ -5049,6 +5084,8 @@ SYSCTL_JAIL_PARAM(, osreldate, CTLTYPE_INT | CTLFLAG_RDTUN, "I",
      "Jail value for kern.osreldate and uname -K");
  SYSCTL_JAIL_PARAM_STRING(, osrelease, CTLFLAG_RDTUN, OSRELEASELEN,
      "Jail value for kern.osrelease and uname -r");
@@ -122,7 +122,7 @@ index dd420f8..cb6167b 100644
      "I", "Jail cannot see all mounted file systems");
  SYSCTL_JAIL_PARAM(, devfs_ruleset, CTLTYPE_INT | CTLFLAG_RW,
 diff --git a/sys/kern/kern_mib.c b/sys/kern/kern_mib.c
-index ebee2e8..58ee097 100644
+index ebee2e88b..58ee09761 100644
 --- a/sys/kern/kern_mib.c
 +++ b/sys/kern/kern_mib.c
 @@ -106,8 +106,23 @@ SYSCTL_CONST_STRING(_kern, KERN_VERSION, version, CTLFLAG_RD,
@@ -152,10 +152,10 @@ index ebee2e8..58ee097 100644
  SYSCTL_INT(_kern, KERN_MAXPROC, maxproc, CTLFLAG_RDTUN | CTLFLAG_NOFETCH,
      &maxproc, 0, "Maximum number of processes");
 diff --git a/sys/sys/jail.h b/sys/sys/jail.h
-index e6a13e6..16d1330 100644
+index 32d7ea3bb..08f880385 100644
 --- a/sys/sys/jail.h
 +++ b/sys/sys/jail.h
-@@ -146,6 +146,7 @@ MALLOC_DECLARE(M_PRISON);
+@@ -239,6 +239,7 @@ MALLOC_DECLARE(M_PRISON);
  #define	HOSTUUIDLEN	64
  #define	DEFAULT_HOSTUUID	"00000000-0000-0000-0000-000000000000"
  #define	OSRELEASELEN	32
@@ -163,7 +163,7 @@ index e6a13e6..16d1330 100644
  
  #define	JAIL_META_PRIVATE	"meta"
  #define	JAIL_META_SHARED	"env"
-@@ -217,6 +218,8 @@ struct prison {
+@@ -310,6 +311,8 @@ struct prison {
  	char		 pr_domainname[MAXHOSTNAMELEN];	/* (p) jail domainname */
  	char		 pr_hostuuid[HOSTUUIDLEN];	/* (p) jail hostuuid */
  	char		 pr_osrelease[OSRELEASELEN];	/* (c) kern.osrelease value */
@@ -172,6 +172,3 @@ index e6a13e6..16d1330 100644
  };
  
  struct prison_racct {
--- 
-2.54.0 (Apple Git-157)
-

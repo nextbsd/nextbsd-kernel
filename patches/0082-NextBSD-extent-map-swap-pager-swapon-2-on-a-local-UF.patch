@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: pkgdemon <jpm820@gmail.com>
 Date: Sun, 1 Nov 2026 01:56:58 -0500
-Subject: [PATCH 82/82] NextBSD: extent-map swap pager: swapon(2) on a local
- UFS regular file
+Subject: [PATCH] NextBSD: extent-map swap pager: swapon(2) on a local UFS
+ regular file
 
 sys_swapon() accepts a regular file only on a network filesystem, so a
 local swap file has to go through md(4), whose kthread is not pageproc
@@ -58,7 +58,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 650 insertions(+), 5 deletions(-)
 
 diff --git a/sys/geom/geom_vfs.c b/sys/geom/geom_vfs.c
-index 122e2f6a0..0e0f13e16 100644
+index 74723f430..3a214ced9 100644
 --- a/sys/geom/geom_vfs.c
 +++ b/sys/geom/geom_vfs.c
 @@ -97,10 +97,8 @@ static void
@@ -125,10 +125,10 @@ index 122e2f6a0..0e0f13e16 100644
  
  void
 diff --git a/sys/geom/geom_vfs.h b/sys/geom/geom_vfs.h
-index 56b91dd10..7b5e06c96 100644
+index 01efc3e19..61745eb26 100644
 --- a/sys/geom/geom_vfs.h
 +++ b/sys/geom/geom_vfs.h
-@@ -32,11 +32,14 @@
+@@ -32,6 +32,7 @@
  struct vnode;
  struct bufobj;
  struct buf;
@@ -136,15 +136,16 @@ index 56b91dd10..7b5e06c96 100644
  
  extern struct buf_ops *g_vfs_bufops;
  
- void g_vfs_strategy(struct bufobj *bo, struct buf *bp);
- int g_vfs_open(struct vnode *vp, struct g_consumer **cpp, const char *fsname, int wr);
+@@ -40,5 +41,7 @@ int g_vfs_open(struct vnode *vp, struct g_consumer **cpp,
+     const char *fsname, int wr);
  void g_vfs_close(struct g_consumer *cp);
+ void g_vfs_close_unlocked(struct g_consumer *cp);
 +int g_vfs_io_start(struct g_consumer *cp);
 +void g_vfs_io_done(struct g_consumer *cp);
  
  #endif /* _GEOM_GEOM_VFS_H_ */
 diff --git a/sys/kern/vfs_mount.c b/sys/kern/vfs_mount.c
-index 6f6182ae8..1b28b49fd 100644
+index 6ee2458f4..4d4156a76 100644
 --- a/sys/kern/vfs_mount.c
 +++ b/sys/kern/vfs_mount.c
 @@ -64,6 +64,8 @@
@@ -156,7 +157,7 @@ index 6f6182ae8..1b28b49fd 100644
  #include <vm/uma.h>
  
  #include <geom/geom.h>
-@@ -1407,6 +1409,16 @@ vfs_domount_update(
+@@ -1413,6 +1415,16 @@ vfs_domount_update(
  		vfs_deleteopt(*optlist, "fsid");
  	}
  
@@ -173,7 +174,7 @@ index 6f6182ae8..1b28b49fd 100644
  	mnt_union = 0;
  	MNT_ILOCK(mp);
  	if ((mp->mnt_kern_flag & MNTK_UNMOUNT) != 0) {
-@@ -2367,7 +2379,15 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
+@@ -2392,7 +2404,15 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
  	mp->mnt_kern_flag &= ~MNTK_ASYNC;
  	MNT_IUNLOCK(mp);
  	vfs_deallocate_syncvnode(mp);
@@ -191,7 +192,7 @@ index 6f6182ae8..1b28b49fd 100644
  	vfs_rel(mp);
  	/*
 diff --git a/sys/vm/swap_pager.c b/sys/vm/swap_pager.c
-index 834c757aa..d277242fa 100644
+index e4366685e..1bc77f673 100644
 --- a/sys/vm/swap_pager.c
 +++ b/sys/vm/swap_pager.c
 @@ -92,6 +92,7 @@
@@ -220,7 +221,7 @@ index 834c757aa..d277242fa 100644
  static __exclusive_cache_line u_long swap_reserved;
  static u_long swap_total;
  static int sysctl_page_shift(SYSCTL_HANDLER_ARGS);
-@@ -2684,6 +2689,12 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
+@@ -2780,6 +2785,12 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
  		 * way that nfs_mountroot() sets up diskless swapping.
  		 */
  		error = swaponvp(td, vp, attr.va_size / DEV_BSIZE);
@@ -233,7 +234,7 @@ index 834c757aa..d277242fa 100644
  	}
  
  	if (error != 0)
-@@ -3422,6 +3433,583 @@ swaponvp(struct thread *td, struct vnode *vp, u_long nblks)
+@@ -3522,6 +3533,583 @@ swaponvp(struct thread *td, struct vnode *vp, u_long nblks)
  	return (error);
  }
  
@@ -818,7 +819,7 @@ index 834c757aa..d277242fa 100644
  sysctl_swap_async_max(SYSCTL_HANDLER_ARGS)
  {
 diff --git a/sys/vm/swap_pager.h b/sys/vm/swap_pager.h
-index da1457762..b61a441fd 100644
+index dc5efed9f..81cf3d593 100644
 --- a/sys/vm/swap_pager.h
 +++ b/sys/vm/swap_pager.h
 @@ -40,6 +40,7 @@
@@ -837,6 +838,3 @@ index da1457762..b61a441fd 100644
  int swap_pager_reserve(vm_object_t, vm_pindex_t, vm_pindex_t);
  void swap_pager_status(int *total, int *used);
  u_long swap_pager_swapped_pages(vm_object_t object);
--- 
-2.54.0 (Apple Git-157)
-

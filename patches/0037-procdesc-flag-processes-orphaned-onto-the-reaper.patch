@@ -1,8 +1,7 @@
-From e3b99a70e1ad40de91ab1fb2008a83a492e809b1 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: pkgdemon <jpm820@gmail.com>
 Date: Thu, 3 Sep 2026 10:09:13 -0500
-Subject: [PATCH 2/2] procdesc: flag processes this path orphans onto the
- reaper
+Subject: [PATCH] procdesc: flag processes this path orphans onto the reaper
 
 procdesc_close() has two branches for a process whose last descriptor is
 going away. If it is already a zombie it is proc_reap()ed on the spot, which
@@ -51,41 +50,38 @@ Refs nextbsd-kernel#179, #173, #174, #177.
  1 file changed, 25 insertions(+)
 
 diff --git a/sys/kern/sys_procdesc.c b/sys/kern/sys_procdesc.c
-index 9360ec147f8..2687fd3a514 100644
+index 774774bdf..d0bc23a97 100644
 --- a/sys/kern/sys_procdesc.c
 +++ b/sys/kern/sys_procdesc.c
-@@ -404,6 +404,31 @@ procdesc_close(struct file *fp, struct thread *td)
- 			 */
- 			p->p_sigparent = SIGCHLD;
- 			if ((p->p_flag & P_TRACED) == 0) {
-+				/*
-+				 * nextbsd#179: the other orphan-onto-the-reaper
-+				 * site, and the reason libcasper tools leaked.
-+				 * exit1() flags its own reparented children so
-+				 * the kernel can reap them if the reaper turns
-+				 * out to be init, which does not wait(2) on
-+				 * NextBSD; this path reparents too, and without
-+				 * the flag the process we are about to SIGKILL
-+				 * exits with p_pptr == initproc, takes no
-+				 * autoreap branch, and is left a zombie that
-+				 * the sweep cannot even see.
-+				 *
-+				 * Measured: every Capsicum-sandboxed tool in
-+				 * base -- strings, md5, head, tail -- pdforks
-+				 * libcasper helpers that end here, so each run
-+				 * leaked exactly one.
-+				 *
-+				 * Nothing further is needed: the process is
-+				 * still alive at this point, so its own exit1()
-+				 * enqueues the sweep the same way any other
-+				 * orphan does. The PRS_ZOMBIE branch above is
-+				 * already correct -- it proc_reap()s on the
-+				 * spot.
-+				 */
-+				p->p_flag2 |= P2_ORPHAN_AUTOREAP;
- 				proc_reparent(p, p->p_reaper, true);
- 			} else {
- 				proc_clear_orphan(p);
--- 
-2.50.1 (Apple Git-155)
-
+@@ -463,6 +463,31 @@ procdesc_close(struct file *fp, struct thread *td)
+ 				 */
+ 				p->p_sigparent = SIGCHLD;
+ 				if ((p->p_flag & P_TRACED) == 0) {
++					/*
++					 * nextbsd#179: the other orphan-onto-the-
++					 * reaper site, and the reason libcasper
++					 * tools leaked. exit1() flags its own
++					 * reparented children so the kernel can reap
++					 * them if the reaper turns out to be init,
++					 * which does not wait(2) on NextBSD; this
++					 * path reparents too, and without the flag
++					 * the process we are about to SIGKILL exits
++					 * with p_pptr == initproc, takes no autoreap
++					 * branch, and is left a zombie that the sweep
++					 * cannot even see.
++					 *
++					 * Measured: every Capsicum-sandboxed tool in
++					 * base -- strings, md5, head, tail -- pdforks
++					 * libcasper helpers that end here, so each run
++					 * leaked exactly one.
++					 *
++					 * The process is still alive here, so its own
++					 * exit1() enqueues the sweep like any other
++					 * orphan. (releng/15.2 only gets here when
++					 * no waitpid(2) or failed-finstall reference
++					 * is left; see p_zombieref above.)
++					 */
++					p->p_flag2 |= P2_ORPHAN_AUTOREAP;
+ 					proc_reparent(p, p->p_reaper, true);
+ 				} else {
+ 					proc_clear_orphan(p);
