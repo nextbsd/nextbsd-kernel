@@ -129,3 +129,4 @@
 0142-NextBSD-uart_pl011-finish-short-writes-so-Bluetooth-gets-every-command.patch
 0143-NextBSD-brcmstb_iic-the-HDMI-DDC-buses-of-the-Pi-5-have-an-I2C-driver.patch
 0144-NextBSD-swap_pager-let-a-kernel-extension-swap-on-a-GEOM-provider.patch
+0145-NextBSD-sdio-function-drivers-get-SDIO-card-interrupts.patch
