@@ -127,3 +127,4 @@
 0140-NextBSD-bcm2835_sdhci-read-SDIO-data-with-PIO-when-t.patch
 0141-NextBSD-bcm2835_sdhci-leave-the-data-interrupts-of-a.patch
 0142-NextBSD-uart_pl011-finish-short-writes-so-Bluetooth-gets-every-command.patch
+0143-NextBSD-brcmstb_iic-the-HDMI-DDC-buses-of-the-Pi-5-have-an-I2C-driver.patch

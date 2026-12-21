@@ -1,0 +1,431 @@
+From: probonopd <probonopd@users.noreply.github.com>
+Subject: [PATCH] NextBSD: brcmstb_iic: the HDMI DDC buses of the Pi 5 have an I2C driver
+
+The two HDMI connectors of the BCM2712 (Raspberry Pi 5 family) have their
+DDC pins on "brcm,brcmstb-i2c" controllers, for which FreeBSD has no driver.
+Without one the display driver can only take EDID from the firmware, has no
+SCDC (so modes above 340 MHz are refused) and nothing can speak DDC/CI to
+the monitor.
+
+Add an iicbus controller driver for these blocks. Transfers are split into
+chunks of up to 32 bytes and completion is polled. The bus speed is capped
+at 50 kHz: at the device tree's 97.5 kHz a BenQ GW2260's DDC/CI answers were
+corrupt, at 50 kHz all were intact; EDID needs about 25 ms at that speed.
+The controller attaches in BUS_PASS_RESOURCE so it exists when the HDMI
+driver binds.
+
+---
+diff --git a/sys/arm/broadcom/bcm2835/brcmstb_iic.c sys/arm/broadcom/bcm2835/brcmstb_iic.c
+new file mode 100644
+index 00000000..594259ff
+--- /dev/null
++++ b/sys/arm/broadcom/bcm2835/brcmstb_iic.c
+@@ -0,0 +1,397 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 Simon Peter
++ */
++
++#include <sys/cdefs.h>
++/*
++ * I2C master for the Broadcom set-top-box "BSC" blocks ("brcm,brcmstb-i2c").
++ *
++ * On the BCM2712 (Raspberry Pi 5 family) these two controllers, at
++ * 0x7d508200 and 0x7d508280, are wired to the DDC pins of the two HDMI
++ * connectors. The display driver needs them to read the EDID, to do the SCDC
++ * handshake that HDMI 2.0 modes above 340 MHz require, and a user program
++ * needs them for DDC/CI (monitor brightness and input selection).
++ *
++ * The block is a register-driven engine: the transfer is described in a few
++ * registers and started with one write, and it holds at most eight 32-bit
++ * data registers, so a transfer is split into chunks of up to 32 bytes.
++ * Which chunk begins with a start condition and which ends with a stop is
++ * selected with three bits (NOSTART, NOSTOP, RESTART) in the enable register.
++ *
++ * Completion is polled. The block has an interrupt line, but a DDC transfer
++ * is a few hundred bytes at most, and polling needs no interrupt controller
++ * routing.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/bus.h>
++#include <sys/kernel.h>
++#include <sys/lock.h>
++#include <sys/module.h>
++#include <sys/mutex.h>
++#include <sys/rman.h>
++
++#include <machine/bus.h>
++
++#include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/ofw_bus_subr.h>
++
++#include <dev/iicbus/iicbus.h>
++#include <dev/iicbus/iiconf.h>
++
++#include "iicbus_if.h"
++
++/* Register offsets. */
++#define	BSC_CHIP_ADDRESS	0x00	/* 8-bit address, bit 0 is read */
++#define	BSC_DATA_IN(n)		(0x04 + (n) * 4)	/* write data, 8 words */
++#define	BSC_CNT			0x24	/* bytes in this chunk */
++#define	BSC_CTL			0x28
++#define	BSC_IIC_ENABLE		0x2c	/* start, conditions and status */
++#define	BSC_DATA_OUT(n)		(0x30 + (n) * 4)	/* read data, 8 words */
++#define	BSC_CTLHI		0x50
++
++#define	BSC_NDATA		8
++#define	BSC_CHUNK		(BSC_NDATA * 4)
++#define	BSC_CNT_MASK		0x3f
++
++#define	CTL_DTF_MASK		0x03	/* 0 write, 1 read */
++#define	CTL_DTF_READ		0x01
++#define	CTL_SCL_SEL_SHIFT	4
++#define	CTL_SCL_SEL_MASK	(0x3 << CTL_SCL_SEL_SHIFT)
++#define	CTL_INT_EN		0x40
++#define	CTL_DIV_CLK		0x80
++
++#define	EN_ENABLE		0x01	/* go; cleared by the block when done */
++#define	EN_INTRP		0x02	/* done (status) */
++#define	EN_NOACK		0x04	/* the target did not acknowledge */
++#define	EN_NOSTOP		0x10
++#define	EN_NOSTART		0x20
++#define	EN_RESTART		0x40
++#define	EN_COND_MASK		(EN_NOSTOP | EN_NOSTART | EN_RESTART)
++
++#define	CTLHI_DATAREG_4BYTE	0x40	/* data registers hold 4 bytes each */
++
++#define	BSC_DDC_MAX_HZ		50000
++#define	BSC_TIMEOUT_US		100000
++#define	BSC_POLL_US		20
++
++/* Bus speeds the block can generate, as SCL select value and divider bit. */
++static const struct {
++	uint32_t	hz;
++	uint32_t	ctl;
++} bsc_speeds[] = {
++	{ 375000, 0 << CTL_SCL_SEL_SHIFT },
++	{ 390000, 1 << CTL_SCL_SEL_SHIFT },
++	{ 187500, 2 << CTL_SCL_SEL_SHIFT },
++	{ 200000, 3 << CTL_SCL_SEL_SHIFT },
++	{ 93750, (0 << CTL_SCL_SEL_SHIFT) | CTL_DIV_CLK },
++	{ 97500, (1 << CTL_SCL_SEL_SHIFT) | CTL_DIV_CLK },
++	{ 46875, (2 << CTL_SCL_SEL_SHIFT) | CTL_DIV_CLK },
++	{ 50000, (3 << CTL_SCL_SEL_SHIFT) | CTL_DIV_CLK },
++};
++
++struct brcmstb_iic_softc {
++	device_t		sc_dev;
++	device_t		sc_iicbus;
++	struct resource		*sc_mem;
++	struct mtx		sc_mtx;
++	uint32_t		sc_ctl;		/* speed bits, kept across transfers */
++};
++
++#define	BSC_LOCK(sc)		mtx_lock(&(sc)->sc_mtx)
++#define	BSC_UNLOCK(sc)		mtx_unlock(&(sc)->sc_mtx)
++#define	BSC_READ(sc, reg)	bus_read_4((sc)->sc_mem, (reg))
++#define	BSC_WRITE(sc, reg, v)	bus_write_4((sc)->sc_mem, (reg), (v))
++
++static struct ofw_compat_data compat_data[] = {
++	{"brcm,brcmstb-i2c",	1},
++	{NULL,			0}
++};
++
++static int
++brcmstb_iic_probe(device_t dev)
++{
++
++	if (!ofw_bus_status_okay(dev))
++		return (ENXIO);
++	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0)
++		return (ENXIO);
++
++	device_set_desc(dev, "Broadcom STB I2C controller");
++	return (BUS_PROBE_DEFAULT);
++}
++
++static uint32_t
++brcmstb_iic_speed_bits(device_t dev, uint32_t hz)
++{
++	u_int i;
++
++	for (i = 0; i < nitems(bsc_speeds); i++) {
++		if (bsc_speeds[i].hz == hz)
++			return (bsc_speeds[i].ctl);
++	}
++
++	/* The firmware's setting stays; the device tree value is not one the
++	 * block can make. */
++	device_printf(dev, "unsupported clock-frequency %u, keeping the "
++	    "firmware's bus speed\n", hz);
++	return (0);
++}
++
++static int
++brcmstb_iic_attach(device_t dev)
++{
++	struct brcmstb_iic_softc *sc;
++	pcell_t freq;
++	uint32_t ctl;
++	int rid;
++
++	sc = device_get_softc(dev);
++	sc->sc_dev = dev;
++	mtx_init(&sc->sc_mtx, device_get_nameunit(dev), "brcmstb_iic", MTX_DEF);
++
++	rid = 0;
++	sc->sc_mem = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
++	    RF_ACTIVE);
++	if (sc->sc_mem == NULL) {
++		device_printf(dev, "cannot map the registers\n");
++		mtx_destroy(&sc->sc_mtx);
++		return (ENXIO);
++	}
++
++	ctl = BSC_READ(sc, BSC_CTL) & ~(CTL_SCL_SEL_MASK | CTL_DIV_CLK |
++	    CTL_INT_EN | CTL_DTF_MASK);
++	if (OF_getencprop(ofw_bus_get_node(dev), "clock-frequency", &freq,
++	    sizeof(freq)) != sizeof(freq))
++		freq = 97500;
++	/*
++	 * The device tree asks for 97.5 kHz, which the block generates
++	 * accurately (measured: 96 kHz), but a monitor's DDC/CI microcontroller
++	 * then answers garbage: on a BenQ GW2260 every reply to a get-VCP request
++	 * had a corrupt length byte or was cut short, at 94 kHz and above.
++	 * At 50 kHz all replies were intact. EDID and SCDC accesses work at any
++	 * speed, and a 128-byte EDID takes only about 25 ms at 50 kHz, so the
++	 * bus never runs faster than that.
++	 */
++	if (freq > BSC_DDC_MAX_HZ)
++		freq = BSC_DDC_MAX_HZ;
++	ctl |= brcmstb_iic_speed_bits(dev, freq);
++	sc->sc_ctl = ctl;
++	BSC_WRITE(sc, BSC_CTL, ctl);
++	BSC_WRITE(sc, BSC_CTLHI, CTLHI_DATAREG_4BYTE);
++
++	sc->sc_iicbus = device_add_child(dev, "iicbus", DEVICE_UNIT_ANY);
++	if (sc->sc_iicbus == NULL) {
++		device_printf(dev, "cannot add the iicbus child\n");
++		bus_release_resource(dev, SYS_RES_MEMORY, 0, sc->sc_mem);
++		mtx_destroy(&sc->sc_mtx);
++		return (ENXIO);
++	}
++	bus_attach_children(dev);
++	return (0);
++}
++
++static int
++brcmstb_iic_detach(device_t dev)
++{
++	struct brcmstb_iic_softc *sc;
++	int error;
++
++	sc = device_get_softc(dev);
++	error = bus_generic_detach(dev);
++	if (error != 0)
++		return (error);
++	if (sc->sc_mem != NULL)
++		bus_release_resource(dev, SYS_RES_MEMORY, 0, sc->sc_mem);
++	mtx_destroy(&sc->sc_mtx);
++	return (0);
++}
++
++/*
++ * Start the chunk that is already described in the registers and wait until
++ * the block reports it done.
++ */
++static int
++brcmstb_iic_run(struct brcmstb_iic_softc *sc, uint32_t cond, bool noack_ok)
++{
++	uint32_t en;
++	u_int waited;
++
++	/* A leftover completion status from an earlier chunk blocks a start. */
++	for (waited = 0; (BSC_READ(sc, BSC_IIC_ENABLE) & EN_INTRP) != 0;
++	    waited += BSC_POLL_US) {
++		if (waited >= BSC_TIMEOUT_US)
++			return (IIC_ETIMEOUT);
++		DELAY(BSC_POLL_US);
++	}
++
++	BSC_WRITE(sc, BSC_IIC_ENABLE, cond | EN_ENABLE);
++
++	for (waited = 0;; waited += BSC_POLL_US) {
++		en = BSC_READ(sc, BSC_IIC_ENABLE);
++		if ((en & EN_INTRP) != 0)
++			break;
++		if (waited >= BSC_TIMEOUT_US) {
++			BSC_WRITE(sc, BSC_CNT, 0);
++			BSC_WRITE(sc, BSC_IIC_ENABLE, 0);
++			return (IIC_ETIMEOUT);
++		}
++		DELAY(BSC_POLL_US);
++	}
++
++	BSC_WRITE(sc, BSC_CNT, 0);
++	BSC_WRITE(sc, BSC_IIC_ENABLE, 0);
++
++	if ((en & EN_NOACK) != 0 && !noack_ok)
++		return (IIC_ENOACK);
++	return (0);
++}
++
++static int
++brcmstb_iic_chunk(struct brcmstb_iic_softc *sc, struct iic_msg *msg,
++    u_int off, u_int len, uint32_t cond)
++{
++	uint32_t word;
++	u_int i, b;
++	int error;
++	bool rd;
++
++	rd = (msg->flags & IIC_M_RD) != 0;
++
++	BSC_WRITE(sc, BSC_CHIP_ADDRESS, (msg->slave & 0xfe) | (rd ? 1 : 0));
++	BSC_WRITE(sc, BSC_CTL, sc->sc_ctl | CTL_INT_EN |
++	    (rd ? CTL_DTF_READ : 0));
++	BSC_WRITE(sc, BSC_CNT, len & BSC_CNT_MASK);
++
++	if (!rd) {
++		for (i = 0; i * 4 < len; i++) {
++			word = 0;
++			for (b = 0; b < 4 && i * 4 + b < len; b++)
++				word |= (uint32_t)msg->buf[off + i * 4 + b] <<
++				    (8 * b);
++			BSC_WRITE(sc, BSC_DATA_IN(i), word);
++		}
++	}
++
++	error = brcmstb_iic_run(sc, cond, false);
++	/* The completion interrupt is never routed; keep the block quiet. */
++	BSC_WRITE(sc, BSC_CTL, sc->sc_ctl);
++	if (error != 0)
++		return (error);
++
++	if (rd) {
++		for (i = 0; i * 4 < len; i++) {
++			word = BSC_READ(sc, BSC_DATA_OUT(i));
++			for (b = 0; b < 4 && i * 4 + b < len; b++)
++				msg->buf[off + i * 4 + b] = (word >> (8 * b)) &
++				    0xff;
++		}
++	}
++	return (0);
++}
++
++static int
++brcmstb_iic_transfer(device_t dev, struct iic_msg *msgs, uint32_t nmsgs)
++{
++	struct brcmstb_iic_softc *sc;
++	struct iic_msg *msg;
++	uint32_t cond, i;
++	u_int off, len;
++	bool first, last;
++	int error;
++
++	sc = device_get_softc(dev);
++	error = 0;
++	BSC_LOCK(sc);
++	for (i = 0; i < nmsgs && error == 0; i++) {
++		msg = &msgs[i];
++		off = 0;
++		do {
++			len = MIN((u_int)msg->len - off, BSC_CHUNK);
++			first = (off == 0);
++			last = (off + len >= msg->len);
++
++			/*
++			 * Only the first chunk of a message starts the bus
++			 * (unless the caller asked to continue the previous
++			 * one); only the last chunk of a message may end it.
++			 * Ending without a stop is a repeated start when
++			 * another message follows, and a bare "no stop"
++			 * otherwise.
++			 */
++			cond = 0;
++			if (!first || (msg->flags & IIC_M_NOSTART) != 0)
++				cond |= EN_NOSTART;
++			if (!last)
++				cond |= EN_NOSTOP;
++			else if (i + 1 < nmsgs) {
++				if ((msgs[i + 1].flags & IIC_M_NOSTART) != 0)
++					cond |= EN_NOSTOP;
++				else
++					cond |= EN_NOSTOP | EN_RESTART;
++			} else if ((msg->flags & IIC_M_NOSTOP) != 0)
++				cond |= EN_NOSTOP;
++
++			error = brcmstb_iic_chunk(sc, msg, off, len, cond);
++			off += len;
++		} while (error == 0 && off < msg->len);
++	}
++	BSC_UNLOCK(sc);
++	return (error);
++}
++
++static int
++brcmstb_iic_reset(device_t dev, u_char speed, u_char addr, u_char *oldaddr)
++{
++
++	/* The bus speed comes from the device tree; there is nothing else to
++	 * reset between transfers. */
++	return (IIC_ENOADDR);
++}
++
++static phandle_t
++brcmstb_iic_get_node(device_t bus, device_t dev)
++{
++
++	/* The only child is the iicbus, which stands for our own node, so
++	 * that a consumer can find this bus from its "ddc" phandle. */
++	return (ofw_bus_get_node(bus));
++}
++
++static device_method_t brcmstb_iic_methods[] = {
++	/* Device interface */
++	DEVMETHOD(device_probe,		brcmstb_iic_probe),
++	DEVMETHOD(device_attach,	brcmstb_iic_attach),
++	DEVMETHOD(device_detach,	brcmstb_iic_detach),
++
++	/* iicbus interface */
++	DEVMETHOD(iicbus_reset,		brcmstb_iic_reset),
++	DEVMETHOD(iicbus_callback,	iicbus_null_callback),
++	DEVMETHOD(iicbus_transfer,	brcmstb_iic_transfer),
++
++	/* ofw_bus interface */
++	DEVMETHOD(ofw_bus_get_node,	brcmstb_iic_get_node),
++
++	DEVMETHOD_END
++};
++
++static driver_t brcmstb_iic_driver = {
++	"iichb",
++	brcmstb_iic_methods,
++	sizeof(struct brcmstb_iic_softc),
++};
++
++DRIVER_MODULE(iicbus, brcmstb_iic, iicbus_driver, 0, 0);
++/*
++ * Attach early: the HDMI driver binds in BUS_PASS_SUPPORTDEV and looks for
++ * its DDC bus then. The iicbus child below attaches in the default pass,
++ * which is why the display driver talks to this controller directly.
++ */
++EARLY_DRIVER_MODULE(brcmstb_iic, simplebus, brcmstb_iic_driver, 0, 0,
++    BUS_PASS_RESOURCE);
++MODULE_DEPEND(brcmstb_iic, iicbus, IICBUS_MINVER, IICBUS_PREFVER,
++    IICBUS_MAXVER);
++MODULE_VERSION(brcmstb_iic, 1);
+diff --git a/sys/conf/files.arm64 b/sys/conf/files.arm64
+--- a/sys/conf/files.arm64
++++ b/sys/conf/files.arm64
+@@ -603,6 +603,7 @@
+ arm/broadcom/bcm2835/bcm2712_mip.c			optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/bcm2712_sdhci.c			optional soc_brcm_bcm2712 sdhci fdt regulator clk
+ arm/broadcom/bcm2835/brcmstb_gpio.c			optional soc_brcm_bcm2712 gpio fdt
++arm/broadcom/bcm2835/brcmstb_iic.c			optional soc_brcm_bcm2712 iicbus fdt
+ arm/broadcom/bcm2835/bcm2712_pinctrl.c			optional soc_brcm_bcm2712 fdt
+ arm/broadcom/bcm2835/rp1.c				optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/rp1_clk.c				optional soc_brcm_bcm2712 fdt pci
