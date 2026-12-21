@@ -1,0 +1,21 @@
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:51:44 +0100
+Subject: [PATCH] NextBSD: raspberrypi_gpio: read the firmware GPIOs the right way round
+
+The firmware answers GET_GPIO_STATE with the pin's level, but the driver
+returned its negation, so every pin of the Pi 4's GPIO expander (BT_ON,
+WL_ON, SD_PWR_ON, ...) read back inverted: a pin set high read 0. Linux's
+gpio-raspberrypi-exp returns the level as is (!!get.state).
+---
+diff --git a/sys/arm/broadcom/bcm2835/raspberrypi_gpio.c b/sys/arm/broadcom/bcm2835/raspberrypi_gpio.c
+--- a/sys/arm/broadcom/bcm2835/raspberrypi_gpio.c
++++ b/sys/arm/broadcom/bcm2835/raspberrypi_gpio.c
+@@ -293,7 +293,7 @@
+ 	if (rv == 0 && state.resp.gpio != 0)
+ 		rv = EINVAL;
+ 	if (rv == 0)
+-		*val = !state.resp.state;
++		*val = state.resp.state != 0;
+ 
+ 	return (rv);
+ }
