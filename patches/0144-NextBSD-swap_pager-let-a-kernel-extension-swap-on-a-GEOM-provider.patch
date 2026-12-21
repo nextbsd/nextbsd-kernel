@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH] NextBSD: swap_pager: let a kernel extension swap on a GEOM provider
+
+Only swapon(2) could add swap, and it needs a process, so a kernel extension
+that creates its own swap provider (compressed RAM swap) would need a
+userland service to enable it at every boot. Export swapon_path() and
+swapoff_path(), which take a kernel-space device path, so the extension
+enables and releases its own device node. The system call bodies move into
+kern_swapon() and are shared, so the privilege check and locking stay in one
+place.
+
+The swap pager also never tells a provider that a block is free (it sends no
+BIO_DELETE), so a device that keeps swapped-out data in memory could never
+give a page back. swapon_path() takes an optional callback that
+swp_pager_freeswapspace() calls for every freed range.
+---
+ sys/vm/swap_pager.c | 60 ++++++++++++++++++++++++++++++++++++++++++---
+ sys/vm/swap_pager.h |  5 ++++
+ 2 files changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/sys/vm/swap_pager.c b/sys/vm/swap_pager.c
+index 28abcc8..69707e6 100644
+--- a/sys/vm/swap_pager.c
++++ b/sys/vm/swap_pager.c
+@@ -1408,6 +1408,10 @@ swp_pager_freeswapspace(const struct page_range *range)
+ 				    npages);
+ 				swap_pager_avail += npages;
+ 				swp_sizecheck();
++				if (sp->sw_free != NULL) {
++					sp->sw_free(sp->sw_free_arg,
++					    blk - sp->sw_first, npages);
++				}
+ 			}
+ 			mtx_unlock(&sw_dev_mtx);
+ 			return;
+@@ -3021,8 +3025,17 @@ struct swapon_args {
+ };
+ #endif
+ 
+-int
+-sys_swapon(struct thread *td, struct swapon_args *uap)
++/*
++ * Set by kern_swapon() for the swaponsomething() of the same call; the
++ * swdev_syscall_lock held across both makes that safe, and threading them
++ * through swapongeom() would change the signature of every backend.
++ */
++static sw_free_t *swapon_free_hook;
++static void *swapon_free_arg;
++
++static int
++kern_swapon(struct thread *td, const char *name, enum uio_seg name_seg,
++    sw_free_t *freefn, void *freearg)
+ {
+ 	struct vattr attr;
+ 	struct vnode *vp;
+@@ -3034,6 +3047,8 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
+ 		return (error);
+ 
+ 	sx_xlock(&swdev_syscall_lock);
++	swapon_free_hook = freefn;
++	swapon_free_arg = freearg;
+ 
+ 	/*
+ 	 * Swap metadata may not fit in the KVM if we have physical
+@@ -3045,7 +3060,7 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
+ 	}
+ 
+ 	NDINIT(&nd, LOOKUP, ISOPEN | FOLLOW | LOCKLEAF | AUDITVNODE1,
+-	    UIO_USERSPACE, uap->name);
++	    name_seg, name);
+ 	error = namei(&nd);
+ 	if (error)
+ 		goto done;
+@@ -3076,10 +3091,35 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
+ 	else
+ 		VOP_UNLOCK(vp);
+ done:
++	swapon_free_hook = NULL;
++	swapon_free_arg = NULL;
+ 	sx_xunlock(&swdev_syscall_lock);
+ 	return (error);
+ }
+ 
++int
++sys_swapon(struct thread *td, struct swapon_args *uap)
++{
++	return (kern_swapon(td, uap->name, UIO_USERSPACE, NULL, NULL));
++}
++
++/*
++ * Enable swap on a device node by path, for a kernel extension that creates
++ * its own swap provider (a compressed RAM disk) and so has no process to
++ * call swapon(2) for it. The checks and locking are the system call's.
++ *
++ * freefn, if given, is called with arg, the first page and the number of
++ * pages whenever swap blocks of this device are freed. The swap pager sends
++ * a provider no BIO_DELETE, and a device that keeps the data in memory must
++ * learn that a block is free or it holds the pages of everything ever
++ * swapped out. It runs with the swap device mutex held and must not sleep.
++ */
++int
++swapon_path(const char *path, sw_free_t *freefn, void *arg)
++{
++	return (kern_swapon(curthread, path, UIO_SYSSPACE, freefn, arg));
++}
++
+ /*
+  * Check that the total amount of swap currently configured does not
+  * exceed half the theoretical maximum.  If it does, print a warning
+@@ -3131,6 +3171,8 @@ swaponsomething(struct vnode *vp, void *id, u_long nblks,
+ 	sp->sw_strategy = strategy;
+ 	sp->sw_close = close;
+ 	sp->sw_flags = flags;
++	sp->sw_free = swapon_free_hook;
++	sp->sw_free_arg = swapon_free_arg;
+ 
+ 	/*
+ 	 * Do not free the first blocks in order to avoid overwriting
+@@ -3219,6 +3261,18 @@ done:
+ }
+ 
+ 
++/*
++ * The counterpart of swapon_path(). Without the force flag this fails with
++ * ENOMEM when the contents would not fit in memory, which lets the extension
++ * refuse its own unload instead of losing swapped-out pages.
++ */
++int
++swapoff_path(const char *path, bool force)
++{
++	return (kern_swapoff(curthread, path, UIO_SYSSPACE,
++	    force ? SWAPOFF_FORCE : 0));
++}
++
+ #ifdef COMPAT_FREEBSD13
+ int
+ freebsd13_swapoff(struct thread *td, struct freebsd13_swapoff_args *uap)
+diff --git a/sys/vm/swap_pager.h b/sys/vm/swap_pager.h
+index 9d02837..4959b12 100644
+--- a/sys/vm/swap_pager.h
++++ b/sys/vm/swap_pager.h
+@@ -45,6 +45,7 @@ struct swdevt;
+ struct thread;
+ typedef void sw_strategy_t(struct buf *, struct swdevt *);
+ typedef void sw_close_t(struct thread *, struct swdevt *);
++typedef void sw_free_t(void *, __daddr_t, __daddr_t);
+ 
+ /*
+  * Swap device table
+@@ -62,6 +63,8 @@ struct swdevt {
+ 	TAILQ_ENTRY(swdevt)	sw_list;
+ 	sw_strategy_t		*sw_strategy;
+ 	sw_close_t		*sw_close;
++	sw_free_t		*sw_free;
++	void			*sw_free_arg;
+ };
+ 
+ #define	SW_UNMAPPED	0x01
+@@ -89,6 +92,8 @@ void swap_pager_status(int *total, int *used);
+ u_long swap_pager_swapped_pages(vm_object_t object);
+ void swapoff_all(void);
+ int swap_pager_set_watermarks(int lowat, int hiwat);
++int swapon_path(const char *path, sw_free_t *freefn, void *arg);
++int swapoff_path(const char *path, bool force);
+ bool swap_pager_init_object(vm_object_t object, void *handle,
+     struct ucred *cred, vm_ooffset_t size, vm_ooffset_t offset);
+ 
+-- 
+2.54.0
