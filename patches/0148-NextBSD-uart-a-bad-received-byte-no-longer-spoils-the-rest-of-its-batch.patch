@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:59:38 +0100
+Subject: [PATCH 131/132] NextBSD: uart: a bad received byte no longer spoils
+ the rest of its batch
+
+uart_tty_intr() collected the receive error flags of a batch in one
+variable that it never cleared, so after a framing, parity or overrun
+error every later character of the same batch was handed to the tty with
+that error too: dropped with IGNPAR, marked with PARMRK. A single glitch,
+such as the break a UART sees while its pins are still on another function,
+cost the whole batch. The flags are now cleared for every character.
+---
+ sys/dev/uart/uart_tty.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/uart/uart_tty.c b/sys/dev/uart/uart_tty.c
+index 7f0f730b..42663f29 100644
+--- a/sys/dev/uart/uart_tty.c
++++ b/sys/dev/uart/uart_tty.c
+@@ -320,7 +320,7 @@ uart_tty_intr(void *arg)
+ {
+ 	struct uart_softc *sc = arg;
+ 	struct tty *tp;
+-	int c, err = 0, pend, sig, xc;
++	int c, err, pend, sig, xc;
+ 
+ 	if (sc->sc_leaving)
+ 		return;
+@@ -336,6 +336,13 @@ uart_tty_intr(void *arg)
+ 		while (!uart_rx_empty(sc) && !sc->sc_isquelch) {
+ 			xc = uart_rx_peek(sc);
+ 			c = xc & 0xff;
++			/*
++			 * Per character: carried over, one bad byte (such as
++			 * the break a console UART sees before its pins are
++			 * muxed) marks every later byte of the batch bad, and
++			 * with IGNPAR all of them are dropped.
++			 */
++			err = 0;
+ 			if (xc & UART_STAT_FRAMERR)
+ 				err |= TRE_FRAMING;
+ 			if (xc & UART_STAT_OVERRUN)
