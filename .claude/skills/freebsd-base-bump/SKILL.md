@@ -63,6 +63,14 @@ maintainer on 2026-12-21.
   `_LIBCPP_CLANG_VER`), and that kernel and world build with the pinned
   clang. If a 15.x release ever needs a newer compiler, stop and ask the
   maintainer; never bump LLVM as a side effect of a base move.
+- Also list FreeBSD's compiler-version gates above the pinned clang:
+  `git grep -nE 'COMPILER_VERSION\} *(>=|>) *2[0-9]{5}' -- '*.mk' '*Makefile*'`.
+  FreeBSD tunes warnings for the compiler it ships, so a warning it turns
+  off only from a newer clang stays on (and, with `-Werror`, fatal) for
+  ours. At 15.2, `share/mk/bsd.sys.mk` turned off libc++ 21's C++20
+  extension warnings only from clang 21, and every C++ program in world
+  failed until world patch `0025` applied them from clang 19. The
+  `__FreeBSD_version` audit does not see these gates.
 - At 16.0, the LLVM move is planned with the major bump. Everything built
   with the toolchain's clang (GNUstep, the WebKit SDK and its ccache, Mesa
   and its static LLVM, the on-device clang package) moves with it.
