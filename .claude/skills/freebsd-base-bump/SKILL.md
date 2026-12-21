@@ -131,9 +131,11 @@ drm-kmod.
    compiler is LTS"). Update nextbsd-contrib's major map in the same round.
 3. **Kernel** (this repo): bump `FREEBSD_BRANCH`, `FBSD_VERSION`, `abi/ABI`.
    Rebase `patches/`: every patch must still `git apply` (prepare-src.sh fails
-   on the first that doesn't). The method, the kinds of breakage and every
-   patch that broke at 15.2 are on the wiki:
-   [FreeBSD point-release move: what broke in our patches](https://github.com/nextbsd/nextbsd/wiki/FreeBSD-Point-Release-Patches).
+   on the first that doesn't). The method and the kinds of breakage are on
+   the wiki in [Minor version bump](https://github.com/nextbsd/nextbsd/wiki/Minor-Version-Bump#moving-to-a-new-freebsd-point-release);
+   what broke at each move has its own page, one per move
+   ([FreeBSD 15.1 → 15.2](https://github.com/nextbsd/nextbsd/wiki/FreeBSD-15.1-to-15.2)).
+   Start the next move's page (`FreeBSD-15.2-to-15.3`) as you go.
    In short: fetch the old branch into the new checkout, replay with
    `git am --3way`, place what still fails by hand from `git apply --reject`,
    then regenerate **every** patch file from the commits (`--3way` merges do
