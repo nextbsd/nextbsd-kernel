@@ -38,7 +38,7 @@ Carried out-of-tree for NextBSD.
  1 file changed, 113 insertions(+), 8 deletions(-)
 
 diff --git a/sys/dev/virtio/gpu/virtio_gpu.c b/sys/dev/virtio/gpu/virtio_gpu.c
-index e53ce24..cf36f37 100644
+index e3c0ce4eb..24e2cf890 100644
 --- a/sys/dev/virtio/gpu/virtio_gpu.c
 +++ b/sys/dev/virtio/gpu/virtio_gpu.c
 @@ -60,10 +60,24 @@
@@ -67,9 +67,9 @@ index e53ce24..cf36f37 100644
 + */
 +#define	VTGPU_RESOURCE_ID	0x40000001
  
- struct vtgpu_softc {
- 	/* Must be first so we can cast from info -> softc */
-@@ -74,18 +88,34 @@ struct vtgpu_softc {
+ #if _BYTE_ORDER == _BIG_ENDIAN
+ #define	VTGPU_FORMAT		VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM
+@@ -80,18 +94,34 @@ struct vtgpu_softc {
  	uint64_t		 vtgpu_features;
  
  	struct virtqueue	*vtgpu_ctrl_vq;
@@ -104,7 +104,7 @@ index e53ce24..cf36f37 100644
  static int	vtgpu_negotiate_features(struct vtgpu_softc *);
  static int	vtgpu_setup_features(struct vtgpu_softc *);
  static void	vtgpu_read_config(struct vtgpu_softc *,
-@@ -486,7 +516,11 @@ vtgpu_detach(device_t dev)
+@@ -492,7 +522,11 @@ vtgpu_detach(device_t dev)
  		PE_initialize_console_fb(&sc->vtgpu_fb_info, kPEDisableScreen);
  		PE_initialize_console(NULL, kPEEnableScreen);
  	}
@@ -117,7 +117,7 @@ index e53ce24..cf36f37 100644
  		MPASS(sc->vtgpu_fb_info.fb_size != 0);
  		free((void *)sc->vtgpu_fb_info.fb_vbase,
  		    M_DEVBUF);
-@@ -497,6 +531,60 @@ vtgpu_detach(device_t dev)
+@@ -503,6 +537,60 @@ vtgpu_detach(device_t dev)
  	return (0);
  }
  
@@ -178,7 +178,7 @@ index e53ce24..cf36f37 100644
  static int
  vtgpu_negotiate_features(struct vtgpu_softc *sc)
  {
-@@ -545,18 +633,35 @@ vtgpu_read_config(struct vtgpu_softc *sc,
+@@ -551,18 +639,35 @@ vtgpu_read_config(struct vtgpu_softc *sc,
  #undef VTGPU_GET_CONFIG
  }
  
@@ -218,6 +218,3 @@ index e53ce24..cf36f37 100644
  
  	return (virtio_alloc_virtqueues(dev, nvqs, vq_info));
  }
--- 
-2.54.0 (Apple Git-157)
-

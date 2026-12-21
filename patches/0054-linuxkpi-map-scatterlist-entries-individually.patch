@@ -1,4 +1,4 @@
-From 0ad48ad7aef898b3b9e5e567948d08def16ec70e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: pkgdemon <jpm820@gmail.com>
 Date: Wed, 9 Sep 2026 14:13:06 -0500
 Subject: [PATCH] linuxkpi: map scatterlist entries individually
@@ -42,13 +42,13 @@ nsegments semantics, so this is the safer shape.
 Refs nextbsd-kernel#206, nextbsd-kernel-extensions-graphics#72.
 ---
  sys/compat/linuxkpi/common/src/linux_pci.c | 129 ++++++++++++++-------
- 1 file changed, 87 insertions(+), 42 deletions(-)
+ 1 file changed, 86 insertions(+), 43 deletions(-)
 
 diff --git a/sys/compat/linuxkpi/common/src/linux_pci.c b/sys/compat/linuxkpi/common/src/linux_pci.c
-index e593f92..d1488f1 100644
+index 38077440c..9fc4278f4 100644
 --- a/sys/compat/linuxkpi/common/src/linux_pci.c
 +++ b/sys/compat/linuxkpi/common/src/linux_pci.c
-@@ -2017,30 +2017,42 @@ linux_dma_map_sg_attrs(struct device *dev, struct scatterlist *sgl, int nents,
+@@ -2193,30 +2193,42 @@ linux_dma_map_sg_attrs(struct device *dev, struct scatterlist *sgl, int nents,
      enum dma_data_direction direction, unsigned long attrs)
  {
  	struct linux_dma_priv *priv;
@@ -105,35 +105,37 @@ index e593f92..d1488f1 100644
  		}
  		KASSERT(nseg == 0,
  		    ("More than one segment (nseg=%d)", nseg + 1));
-@@ -2051,32 +2063,51 @@ linux_dma_map_sg_attrs(struct device *dev, struct scatterlist *sgl, int nents,
+@@ -2228,33 +2240,52 @@ linux_dma_map_sg_attrs(struct device *dev, struct scatterlist *sgl, int nents,
  	if ((attrs & DMA_ATTR_SKIP_CPU_SYNC) != 0)
  		goto skip_sync;
  
 -	switch (direction) {
 -	case DMA_BIDIRECTIONAL:
--		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREWRITE);
+-		bus_dmamap_sync(priv->dmat, sgl->dma_map,
+-		    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
 -		break;
 -	case DMA_TO_DEVICE:
--		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREREAD);
+-		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREWRITE);
 -		break;
 -	case DMA_FROM_DEVICE:
--		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREWRITE);
+-		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREREAD);
 -		break;
 -	default:
 -		break;
++	/* Every entry has its own map: sync each (releng/15.2's directions). */
 +	for_each_sg(sgl, sg, nents, i) {
 +		switch (direction) {
 +		case DMA_BIDIRECTIONAL:
 +			bus_dmamap_sync(priv->dmat, sg->dma_map,
-+			    BUS_DMASYNC_PREWRITE);
++			    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
 +			break;
 +		case DMA_TO_DEVICE:
 +			bus_dmamap_sync(priv->dmat, sg->dma_map,
-+			    BUS_DMASYNC_PREREAD);
++			    BUS_DMASYNC_PREWRITE);
 +			break;
 +		case DMA_FROM_DEVICE:
 +			bus_dmamap_sync(priv->dmat, sg->dma_map,
-+			    BUS_DMASYNC_PREWRITE);
++			    BUS_DMASYNC_PREREAD);
 +			break;
 +		default:
 +			break;
@@ -170,14 +172,14 @@ index e593f92..d1488f1 100644
  
  	priv = dev->dma_priv;
  
-@@ -2085,24 +2116,38 @@ linux_dma_unmap_sg_attrs(struct device *dev, struct scatterlist *sgl,
+@@ -2263,24 +2294,36 @@ linux_dma_unmap_sg_attrs(struct device *dev, struct scatterlist *sgl,
  	if ((attrs & DMA_ATTR_SKIP_CPU_SYNC) != 0)
  		goto skip_sync;
  
 -	switch (direction) {
 -	case DMA_BIDIRECTIONAL:
--		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_POSTREAD);
--		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREREAD);
+-		bus_dmamap_sync(priv->dmat, sgl->dma_map,
+-		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 -		break;
 -	case DMA_TO_DEVICE:
 -		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_POSTWRITE);
@@ -197,9 +199,7 @@ index e593f92..d1488f1 100644
 +		switch (direction) {
 +		case DMA_BIDIRECTIONAL:
 +			bus_dmamap_sync(priv->dmat, sg->dma_map,
-+			    BUS_DMASYNC_POSTREAD);
-+			bus_dmamap_sync(priv->dmat, sg->dma_map,
-+			    BUS_DMASYNC_PREREAD);
++			    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 +			break;
 +		case DMA_TO_DEVICE:
 +			bus_dmamap_sync(priv->dmat, sg->dma_map,
@@ -224,6 +224,3 @@ index e593f92..d1488f1 100644
  	DMA_PRIV_UNLOCK(priv);
  }
  
--- 
-2.50.1 (Apple Git-155)
-

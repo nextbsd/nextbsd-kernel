@@ -34,13 +34,14 @@ compile some files twice (nvpair.c is kernel `0106` = world `0002`).
 
 | Repo | What to change |
 |---|---|
-| nextbsd/freebsd-src (fork of freebsd/freebsd-src) | sync the new `releng/X.Y` branch; its daily sync / `Sync Fork` with `force` starts the chain |
-| nextbsd-toolchain | `FREEBSD_BRANCH` in `.github/workflows/build-toolchain.yml` (bakes `/usr/src` and the `*-freebsdX.Y` triple into the image) |
-| nextbsd-kernel (this repo) | `FREEBSD_BRANCH` in `.github/workflows/build.yml`; `FBSD_VERSION` in `ci/prepare-src.sh`; `abi/ABI`; README's version section |
+| nextbsd/freebsd-src (fork of freebsd/freebsd-src) | `sync-fork.yml` syncs every branch in its matrix (the old one stays for Beta); add the new `releng/X.Y`, and move `CHAIN_BRANCH` to it: only that branch starts main's chain (`force` starts it by hand) |
+| nextbsd-toolchain | `FREEBSD_BRANCH` in `.github/workflows/build-toolchain.yml` **and** the `ARG FREEBSD_BRANCH` in both Dockerfiles (bakes `/usr/src` into the image: the kernel and world build from it, so a 15.2 image must publish before a kernel or world PR on 15.2 can build). If the new base brings a new LLVM (`lib/clang/include/llvm/Config/llvm-config.h`; 15.2 went 19.1.7 → 21.1.8), move `llvm/source.env`, `mesa-clc/` (SPIRV-LLVM-Translator matches the LLVM major), the `llvm-19` paths, `llvm-static/` and `ondevice/` (their `*-freebsdX.Y` triples and `CMAKE_SYSTEM_VERSION`) |
+| nextbsd-mesa | `LLVM_STATIC_TAG` (the toolchain's `llvm-static-<version>` release) when LLVM moves |
+| nextbsd-kernel (this repo) | `FREEBSD_BRANCH` in `.github/workflows/build.yml`; `abi/ABI` (`ci/prepare-src.sh` derives `__FreeBSD_version` from it); README's version section |
 | nextbsd-freebsd-compat (world) | `FREEBSD_BRANCH` and the `__FreeBSD_version` step in `.github/workflows/build.yml`; `patches/series` |
 | nextbsd-kernel-extensions, -graphics, -audio, -nvidia | rebuild against the new kernel SDK; graphics: `DRM_KMOD_REF` (the drm-kmod branch matching the base) and `graphics/drm-kmod-patches/`. Note: graphics' `FREEBSD_BRANCH` still reads `releng/15.0`; check what it is used for before trusting it |
 | nextbsd-contrib | `build-contrib.sh`: the `case "$SYS_MAJOR"` map from NextBSD major to the triple's FreeBSD release (`27) OSMAJOR=15; OSMINOR=1`). An unmapped major fails on purpose |
-| nextbsd-pkg | the `NextBSD:<major>:<arch>` ABI it stamps (only if the NextBSD major changes; see below). Nothing to change for `SystemVersion.plist`'s `FreeBSDRelease` (`sw_vers -freebsdRelease`, nextbsd/nextbsd#793): `scripts/build.sh` reads it from the compat world's `bin/freebsd-version`, so it follows the world's `FREEBSD_BRANCH` in the same build, and `install-test.sh` fails if they differ. Check that the new packages say the new release; Server's jails take it as their target base |
+| nextbsd-pkg | the FreeBSD VM `release:` (twice in `.github/workflows/build.yml`, for pkg-static); the `NextBSD:<major>:<arch>` ABI it stamps (only if the NextBSD major changes; see below). Nothing to change for `SystemVersion.plist`'s `FreeBSDRelease` (`sw_vers -freebsdRelease`, nextbsd/nextbsd#793): `scripts/build.sh` reads it from the compat world's `bin/freebsd-version`, so it follows the world's `FREEBSD_BRANCH` in the same build, and `install-test.sh` fails if they differ. Check that the new packages say the new release; Server's jails take it as their target base |
 
 ## Versioning decision first
 
@@ -71,10 +72,11 @@ NB=2800000        # NextBSD's value for that base
 grep -rnE '__FreeBSD_version[[:space:]]*(>=|>|<=|<|==|!=)[[:space:]]*[0-9]{6,7}' \
     --include='*.[ch]' --include='*.cc' --include='*.cpp' . |
 awk -v base="$BASE" -v nb="$NB" '
+  BEGIN { base += 0; nb += 0 }
   { line=$0
     while (match(line, /__FreeBSD_version[ \t]*(>=|>|<=|<|==|!=)[ \t]*[0-9]+/)) {
       e=substr(line, RSTART, RLENGTH); line=substr(line, RSTART+RLENGTH)
-      op=e; sub(/^__FreeBSD_version[ \t]*/, "", op); n=op; sub(/^[^0-9]*/, "", n); sub(/[0-9]+$/, "", op); gsub(/[ \t]/, "", op)
+      op=e; sub(/^__FreeBSD_version[ \t]*/, "", op); n=op; sub(/^[^0-9]*/, "", n); sub(/[0-9]+$/, "", op); gsub(/[ \t]/, "", op); n += 0
       a=(op==">=")?base>=n:(op==">")?base>n:(op=="<=")?base<=n:(op=="<")?base<n:(op=="==")?base==n:base!=n
       b=(op==">=")?nb>=n:(op==">")?nb>n:(op=="<=")?nb<=n:(op=="<")?nb<n:(op=="==")?nb==n:nb!=n
       if (a != b) { print "FLIPS: " $0; break }
@@ -89,6 +91,10 @@ its own, so a compound gate is flagged when any part flips; read it whole.
 drm-kmod's `(>= 1500508 && < 1600000) || >= 1600011` is flagged but is true
 at both values, so it needs no patch.
 
+Keep the `+= 0` lines: without them awk compares the numbers as text
+(`"1502000" < "227001"`), which reports false flips such as sendmail's
+2.2-era gates (found at the 15.2 move).
+
 Record the results as a table in the PR (site, gate, value at base / at
 NextBSD, decision), as nextbsd-kernel-extensions-graphics#109 did for
 drm-kmod.
@@ -101,20 +107,32 @@ drm-kmod.
    same round.
 3. **Kernel** (this repo): bump `FREEBSD_BRANCH`, `FBSD_VERSION`, `abi/ABI`.
    Rebase `patches/`: every patch must still `git apply` (prepare-src.sh fails
-   on the first that doesn't). Then the audit:
+   on the first that doesn't). The method, the kinds of breakage and every
+   patch that broke at 15.2 are on the wiki:
+   [FreeBSD point-release move: what broke in our patches](https://github.com/nextbsd/nextbsd/wiki/FreeBSD-Point-Release-Patches).
+   In short: fetch the old branch into the new checkout, replay with
+   `git am --3way`, place what still fails by hand from `git apply --reject`,
+   then regenerate **every** patch file from the commits (`--3way` merges do
+   not apply with plain `git apply`) and check that the stored patches give
+   the same tree. Also diff, between the old and new branch, every FreeBSD
+   function the patches call or change: at 15.2, `proc_reap()` gained an
+   argument and a rule, and `0029` was wrong although it applied. Then the
+   audit:
    - an API patch whose gate no longer flips is dropped (example: at a 16.x
      base, nvpair.c's `>= 1600010` branch is the right one, so `0106` goes,
      and so does world `0002`);
    - a new `FLIPS` gets a new API patch;
    - a backport already in the new base is dropped from `patches/` and
      `series` (its header says which branch has it): at releng/15.2, `0127`
-     (Linuxulator epoll_pwait sigmask fix, 0143078248 there).
+     (Linuxulator epoll_pwait sigmask fix, 0143078248 there), `0104` and
+     `0105` (cuse). Upstream often changes a backport slightly, so if it
+     doesn't reverse-apply, grep the new base for the lines it adds.
 4. **World** (nextbsd-freebsd-compat): the same rebase and audit over the
    whole tree; keep shared files identical to the kernel's patches.
 5. **Kexts**: rebuild all four kext repos on the new kernel SDK:
    nextbsd-kernel-extensions, -graphics and -audio (the kernel's chain run
-   dispatches these three), then -nvidia by hand once graphics has
-   published. A kernel merge to main dispatches none of them. For
+   dispatches these three, but its token returns 403 since nextbsd-kernel#463:
+   start them by hand), then -nvidia by hand once graphics has published. A kernel merge to main dispatches none of them. For
    graphics, move `DRM_KMOD_REF` to the drm-kmod branch for the base, rebase
    `graphics/drm-kmod-patches/`, and redo its audit table.
 6. **Userland, contrib, pkg, images**: rebuild in that order. The user starts

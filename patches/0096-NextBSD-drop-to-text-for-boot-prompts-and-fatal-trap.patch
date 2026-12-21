@@ -30,14 +30,14 @@ Part of nextbsd/nextbsd#542 (nextbsd-kernel#371).
  sys/arm64/arm64/trap.c   | 4 ++++
  sys/kern/kern_cons.c     | 6 ++++++
  sys/kern/kern_shutdown.c | 3 +++
- sys/kern/vfs_mountroot.c | 4 ++++
- 5 files changed, 20 insertions(+)
+ sys/kern/vfs_mountroot.c | 7 +++++++
+ 5 files changed, 23 insertions(+)
 
 diff --git a/sys/amd64/amd64/trap.c b/sys/amd64/amd64/trap.c
-index 359b3dfe3609cd10265140791be9aae1cbeaa705..532b45269589e651928c6de6b86a96655ce7082e 100644
+index 60a5cdd5a..604fe94e2 100644
 --- a/sys/amd64/amd64/trap.c
 +++ b/sys/amd64/amd64/trap.c
-@@ -51,6 +51,7 @@
+@@ -52,6 +52,7 @@
  #include <sys/asan.h>
  #include <sys/bus.h>
  #include <sys/systm.h>
@@ -45,17 +45,17 @@ index 359b3dfe3609cd10265140791be9aae1cbeaa705..532b45269589e651928c6de6b86a9665
  #include <sys/proc.h>
  #include <sys/ptrace.h>
  #include <sys/kdb.h>
-@@ -1012,6 +1013,8 @@ trap_fatal(struct trapframe *frame, vm_offset_t eva)
+@@ -1029,6 +1030,8 @@ trap_fatal(struct trapframe *frame, vm_offset_t eva)
  {
  	u_int type;
  
 +	/* NextBSD: unmute and leave the splash for the dump (E19). */
 +	PE_panic_console();
  	type = frame->tf_trapno;
- 	trap_diag(frame, eva);
+ 	trap_diag(frame, eva, "\nFatal");
  #ifdef KDB
 diff --git a/sys/arm64/arm64/trap.c b/sys/arm64/arm64/trap.c
-index 867e5c57f8e59199fa5308c6a0f8171beba0cdf3..32043b652d6567b341b6e99eaaa540e54880de22 100644
+index ffd2d360f..3883390d4 100644
 --- a/sys/arm64/arm64/trap.c
 +++ b/sys/arm64/arm64/trap.c
 @@ -35,6 +35,7 @@
@@ -66,7 +66,7 @@ index 867e5c57f8e59199fa5308c6a0f8171beba0cdf3..32043b652d6567b341b6e99eaaa540e5
  #include <sys/proc.h>
  #include <sys/ptrace.h>
  #include <sys/syscall.h>
-@@ -392,6 +393,8 @@ data_abort(struct thread *td, struct trapframe *frame, uint64_t esr,
+@@ -403,6 +404,8 @@ data_abort(struct thread *td, struct trapframe *frame, uint64_t esr,
  				return;
  			}
  
@@ -75,7 +75,7 @@ index 867e5c57f8e59199fa5308c6a0f8171beba0cdf3..32043b652d6567b341b6e99eaaa540e5
  			printf("Fatal data abort:\n");
  			print_registers(frame);
  			print_gp_register("far", far);
-@@ -599,6 +602,7 @@ do_el1h_sync(struct thread *td, struct trapframe *frame)
+@@ -610,6 +613,7 @@ do_el1h_sync(struct thread *td, struct trapframe *frame)
  		    abort_handlers[dfsc] != NULL) {
  			abort_handlers[dfsc](td, frame, esr, far, 0);
  		} else {
@@ -84,7 +84,7 @@ index 867e5c57f8e59199fa5308c6a0f8171beba0cdf3..32043b652d6567b341b6e99eaaa540e5
  			print_gp_register("far", far);
  			printf(" esr: 0x%.16lx\n", esr);
 diff --git a/sys/kern/kern_cons.c b/sys/kern/kern_cons.c
-index cb2f73768aa86cb839dd8ad8b6ba04b0a71cbdbd..27686180325864b95a7a96fbc714897a354f2f71 100644
+index cb2f73768..276861803 100644
 --- a/sys/kern/kern_cons.c
 +++ b/sys/kern/kern_cons.c
 @@ -496,6 +496,12 @@ cngets(char *cp, size_t size, int visible)
@@ -101,7 +101,7 @@ index cb2f73768aa86cb839dd8ad8b6ba04b0a71cbdbd..27686180325864b95a7a96fbc714897a
  
  	lp = cp;
 diff --git a/sys/kern/kern_shutdown.c b/sys/kern/kern_shutdown.c
-index 8950043698584f3de605c8aa0dce2933356bbd79..4ddeae6494b015d0d412d695af24a17e5f80b8e2 100644
+index 895004369..4ddeae649 100644
 --- a/sys/kern/kern_shutdown.c
 +++ b/sys/kern/kern_shutdown.c
 @@ -64,6 +64,7 @@
@@ -122,7 +122,7 @@ index 8950043698584f3de605c8aa0dce2933356bbd79..4ddeae6494b015d0d412d695af24a17e
  	if (newpanic) {
  		(void)vsnprintf(buf, sizeof(buf), fmt, ap);
 diff --git a/sys/kern/vfs_mountroot.c b/sys/kern/vfs_mountroot.c
-index e0d1cec5bd713f3ac5e3b4b4f1fc15938735499f..b8b27829c5e0ff4f69a25aaa2e660b7eafb7984a 100644
+index 4b711b7fb..717fdca4e 100644
 --- a/sys/kern/vfs_mountroot.c
 +++ b/sys/kern/vfs_mountroot.c
 @@ -52,6 +52,7 @@
@@ -133,16 +133,16 @@ index e0d1cec5bd713f3ac5e3b4b4f1fc15938735499f..b8b27829c5e0ff4f69a25aaa2e660b7e
  #include <sys/proc.h>
  #include <sys/filedesc.h>
  #include <sys/reboot.h>
-@@ -524,6 +525,9 @@ parse_dir_ask(char **conf)
+@@ -528,6 +529,12 @@ parse_dir_ask(char **conf)
+ 	cn_mute_save = cn_mute;
+ 	cn_mute = 0;
  
- 	vfs_mountroot_wait();
- 
-+	/* NextBSD: the prompt and its help must be seen (E19). */
++	/*
++	 * NextBSD: unmuting is not enough, the boot splash covers the
++	 * console. Leave it, so the prompt and its help are seen (E19).
++	 */
 +	PE_enter_text_console();
 +
  	printf("\nLoader variables:\n");
  	parse_dir_ask_printenv("vfs.root.mountfrom");
  	parse_dir_ask_printenv("vfs.root.mountfrom.options");
--- 
-2.54.0 (Apple Git-157)
-

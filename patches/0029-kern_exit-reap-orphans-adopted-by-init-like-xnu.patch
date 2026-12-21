@@ -1,4 +1,4 @@
-From 4ad6ee76d2adbc42d55a4b2919e632c0f340108a Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: pkgdemon <jpm820@gmail.com>
 Date: Wed, 2 Sep 2026 17:30:30 -0500
 Subject: [PATCH] kern_exit: reap orphans adopted by init, the way XNU does
@@ -67,12 +67,12 @@ example is gpbs under LoginWindow.
 
 Refs nextbsd-kernel#173.
 ---
- sys/kern/kern_exit.c | 125 ++++++++++++++++++++++++++++++++++++++++++-
- sys/sys/proc.h       |   3 ++
- 2 files changed, 127 insertions(+), 1 deletion(-)
+ sys/kern/kern_exit.c | 135 ++++++++++++++++++++++++++++++++++++++++++-
+ sys/sys/proc.h       |   3 +
+ 2 files changed, 137 insertions(+), 1 deletion(-)
 
 diff --git a/sys/kern/kern_exit.c b/sys/kern/kern_exit.c
-index 667545bd6ac..fad3c2c752f 100644
+index b815db405..5e0ca68c7 100644
 --- a/sys/kern/kern_exit.c
 +++ b/sys/kern/kern_exit.c
 @@ -51,6 +51,7 @@
@@ -83,7 +83,7 @@ index 667545bd6ac..fad3c2c752f 100644
  #include <sys/procdesc.h>
  #include <sys/ptrace.h>
  #include <sys/racct.h>
-@@ -221,6 +222,89 @@ proc_set_p2_wexit(struct proc *p)
+@@ -265,6 +266,99 @@ kern_exit(struct thread *td, int rval, int signo)
   * zombie, and unlink proc from allproc and parent's lists.  Save exit status
   * and rusage for wait().  Check for child processes and orphan them.
   */
@@ -131,7 +131,17 @@ index 667545bd6ac..fad3c2c752f 100644
 +		LIST_FOREACH(p, &initproc->p_children, p_sibling) {
 +			if ((p->p_flag2 & P2_ORPHAN_AUTOREAP) == 0)
 +				continue;
-+			if (p->p_state == PRS_ZOMBIE)
++			/*
++			 * releng/15.2: a zombie is freed only when no
++			 * reference is left (p_zombieref). The sweep stands
++			 * in for the parent (init), so it drops only
++			 * PZOMBIEREF_PARENT; one with an open process
++			 * descriptor is reaped when that closes
++			 * (procdesc_close). Skip it, or the re-scan would
++			 * find it again forever.
++			 */
++			if (p->p_state == PRS_ZOMBIE &&
++			    (p->p_zombieref & PZOMBIEREF_PROCDESC) == 0)
 +				break;
 +			/*
 +			 * Flagged but still running: it is somewhere between
@@ -151,7 +161,7 @@ index 667545bd6ac..fad3c2c752f 100644
 +			continue;
 +		}
 +		/* Consumes proctree_lock and the proc lock on every path. */
-+		proc_reap(curthread, p, NULL, 0);
++		proc_reap(curthread, p, NULL, 0, PZOMBIEREF_PARENT);
 +	}
 +
 +	if (again) {
@@ -173,7 +183,7 @@ index 667545bd6ac..fad3c2c752f 100644
  void
  exit1(struct thread *td, int rval, int signo)
  {
-@@ -228,6 +312,7 @@ exit1(struct thread *td, int rval, int signo)
+@@ -272,6 +366,7 @@ exit1(struct thread *td, int rval, int signo)
  	struct thread *tdt;
  	ksiginfo_t *ksi, *ksi1;
  	int signal_parent;
@@ -181,7 +191,7 @@ index 667545bd6ac..fad3c2c752f 100644
  
  	mtx_assert(&Giant, MA_NOTOWNED);
  	KASSERT(rval == 0 || signo == 0, ("exit1 rv %d sig %d", rval, signo));
-@@ -503,6 +588,16 @@ exit1(struct thread *td, int rval, int signo)
+@@ -548,6 +643,16 @@ exit1(struct thread *td, int rval, int signo)
  		q->p_sigparent = SIGCHLD;
  
  		if ((q->p_flag & P_TRACED) == 0) {
@@ -198,7 +208,7 @@ index 667545bd6ac..fad3c2c752f 100644
  			proc_reparent(q, q->p_reaper, true);
  			if (q->p_state == PRS_ZOMBIE) {
  				/*
-@@ -638,6 +733,7 @@ exit1(struct thread *td, int rval, int signo)
+@@ -683,6 +788,7 @@ exit1(struct thread *td, int rval, int signo)
  	 * exit().
  	 */
  	signal_parent = 0;
@@ -206,7 +216,7 @@ index 667545bd6ac..fad3c2c752f 100644
  	if (p->p_procdesc == NULL || procdesc_exit(p)) {
  		/*
  		 * Notify parent that we're gone.  If parent has the
-@@ -667,7 +763,24 @@ exit1(struct thread *td, int rval, int signo)
+@@ -712,7 +818,24 @@ exit1(struct thread *td, int rval, int signo)
  		} else
  			mtx_unlock(&p->p_pptr->p_sigacts->ps_mtx);
  
@@ -232,7 +242,7 @@ index 667545bd6ac..fad3c2c752f 100644
  			signal_parent = 1;
  		} else if (p->p_sigparent != 0) {
  			if (p->p_sigparent == SIGCHLD) {
-@@ -686,6 +799,16 @@ exit1(struct thread *td, int rval, int signo)
+@@ -731,6 +854,16 @@ exit1(struct thread *td, int rval, int signo)
  		kern_psignal(p->p_pptr, p->p_sigparent);
  	}
  
@@ -250,12 +260,12 @@ index 667545bd6ac..fad3c2c752f 100644
  	prison_proc_free(p->p_ucred->cr_prison);
  
 diff --git a/sys/sys/proc.h b/sys/sys/proc.h
-index 71b0be5bc7c..6d8f50be513 100644
+index bc940cc1e..250e58658 100644
 --- a/sys/sys/proc.h
 +++ b/sys/sys/proc.h
-@@ -895,6 +895,9 @@ struct proc {
+@@ -906,6 +906,9 @@ struct proc {
+ #define	P2_LOGSIGEXIT_ENABLE	0x00800000	/* Disable logging on sigexit */
  #define	P2_LOGSIGEXIT_CTL	0x01000000	/* Override kern.logsigexit */
- 
  #define	P2_HWT			0x02000000	/* Process is using HWT. */
 +#define	P2_ORPHAN_AUTOREAP	0x04000000	/* Orphaned onto the reaper;
 +						   reap at exit with no
@@ -263,6 +273,3 @@ index 71b0be5bc7c..6d8f50be513 100644
  
  /* Flags protected by proctree_lock, kept in p_treeflags. */
  #define	P_TREE_ORPHANED		0x00000001	/* Reparented, on orphan list */
--- 
-2.50.1 (Apple Git-155)
-

@@ -113,13 +113,13 @@ grep -q 'KERN_IDENT); .*nb_arch=' "$nv" || { echo "prepare-src: newvers.sh has n
 
 # __FreeBSD_version (nextbsd-kernel#376) is the NextBSD version from abi/ABI,
 # major*100000 + minor*1000 + patch*10 (27.1.0 -> 2701000), still on the
-# FreeBSD base's API (releng/15.1). newvers.sh reads it from param.h into
+# FreeBSD base's API (releng/15.2). newvers.sh reads it from param.h into
 # osreldate (kern.osreldate), and it is MODULE_VERSION(kernel, ...) and every
 # module's MODULE_KERNEL_MAXVER (roundup(__FreeBSD_version, 100000) - 1,
 # sys/module.h). Kext builds run this script too, so kernel and kexts flip
 # together; a kext built at 1501000 refuses this kernel. The world sets the
 # same value (nextbsd-freebsd-compat). Keyed on the define's NAME, not a
-# patch, like the identity above, so a releng/15.1 version bump can't break
+# patch, like the identity above, so a releng/15.2 version bump can't break
 # it. Only the value changes: newvers.sh and other build files match
 # '^#define[[:space:]]*__FreeBSD_version' as a prefix, so no second
 # similarly named define may be added.

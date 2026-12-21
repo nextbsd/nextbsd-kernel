@@ -27,7 +27,7 @@ env:
   # from: `continuous` on main, `beta-build` on the beta branch
   # (nextbsd/nextbsd#796). The file is the same on both branches.
   BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
-  FREEBSD_BRANCH: releng/15.1
+  FREEBSD_BRANCH: releng/15.2
 
 jobs:
   kernel:

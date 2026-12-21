@@ -1,4 +1,4 @@
-From 39694cdc35bf9d58108bb96357abf4d664542f19 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: pkgdemon <jpm820@gmail.com>
 Date: Thu, 3 Sep 2026 17:24:36 -0500
 Subject: [PATCH] linuxkpi: dma_alloc_wc, dma_alloc_noncoherent and
@@ -57,7 +57,7 @@ Refs nextbsd-kernel#176.
  3 files changed, 113 insertions(+), 4 deletions(-)
 
 diff --git a/sys/compat/linuxkpi/common/include/linux/dma-mapping.h b/sys/compat/linuxkpi/common/include/linux/dma-mapping.h
-index 5e5d40ef833..aeb567411e8 100644
+index bb1ef678e..9dbb555f5 100644
 --- a/sys/compat/linuxkpi/common/include/linux/dma-mapping.h
 +++ b/sys/compat/linuxkpi/common/include/linux/dma-mapping.h
 @@ -92,6 +92,8 @@ struct dma_map_ops {
@@ -69,7 +69,7 @@ index 5e5d40ef833..aeb567411e8 100644
  void *linux_dma_alloc_coherent(struct device *dev, size_t size,
      dma_addr_t *dma_handle, gfp_t flag);
  void *linuxkpi_dmam_alloc_coherent(struct device *dev, size_t size,
-@@ -166,6 +168,45 @@ dma_zalloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
+@@ -175,6 +177,45 @@ dma_zalloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
  	return (dma_alloc_coherent(dev, size, dma_handle, flag | __GFP_ZERO));
  }
  
@@ -115,7 +115,7 @@ index 5e5d40ef833..aeb567411e8 100644
  static inline void *
  dmam_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
      gfp_t flag)
-@@ -183,6 +224,27 @@ dma_free_coherent(struct device *dev, size_t size, void *cpu_addr,
+@@ -192,6 +233,27 @@ dma_free_coherent(struct device *dev, size_t size, void *cpu_addr,
  	kmem_free(cpu_addr, size);
  }
  
@@ -144,7 +144,7 @@ index 5e5d40ef833..aeb567411e8 100644
  dmam_free_coherent(struct device *dev, size_t size, void *addr,
      dma_addr_t dma_handle)
 diff --git a/sys/compat/linuxkpi/common/include/linux/iosys-map.h b/sys/compat/linuxkpi/common/include/linux/iosys-map.h
-index 66c442b8668..5a92a71f649 100644
+index 66c442b86..5a92a71f6 100644
 --- a/sys/compat/linuxkpi/common/include/linux/iosys-map.h
 +++ b/sys/compat/linuxkpi/common/include/linux/iosys-map.h
 @@ -18,6 +18,17 @@ struct iosys_map {
@@ -166,10 +166,10 @@ index 66c442b8668..5a92a71f649 100644
  	struct iosys_map ism_dst = *(_ism_src_p);			\
  	iosys_map_incr(&ism_dst, _off);					\
 diff --git a/sys/compat/linuxkpi/common/src/linux_pci.c b/sys/compat/linuxkpi/common/src/linux_pci.c
-index 87c2f8ce55b..b0613daccd8 100644
+index 2c05271dc..577dedb99 100644
 --- a/sys/compat/linuxkpi/common/src/linux_pci.c
 +++ b/sys/compat/linuxkpi/common/src/linux_pci.c
-@@ -1778,9 +1778,14 @@ linux_dma_unmap(struct device *dev, dma_addr_t dma_addr, size_t len)
+@@ -1893,9 +1893,14 @@ linux_dma_unmap(struct device *dev, dma_addr_t dma_addr, size_t len)
  	lkpi_dma_unmap(dev, dma_addr, len, DMA_NONE, 0);
  }
  
@@ -187,7 +187,7 @@ index 87c2f8ce55b..b0613daccd8 100644
  {
  	struct linux_dma_priv *priv;
  	vm_paddr_t high;
-@@ -1801,7 +1806,7 @@ linux_dma_alloc_coherent(struct device *dev, size_t size,
+@@ -1916,7 +1921,7 @@ linux_dma_alloc_coherent(struct device *dev, size_t size,
  	/* Always zero the allocation. */
  	flag |= M_ZERO;
  	mem = kmem_alloc_contig(size, flag & GFP_NATIVE_MASK, 0, high,
@@ -196,7 +196,7 @@ index 87c2f8ce55b..b0613daccd8 100644
  	if (mem != NULL) {
  		*dma_handle = linux_dma_map_phys_common(dev, vtophys(mem), size,
  		    priv->dmat_coherent);
-@@ -1815,6 +1820,37 @@ linux_dma_alloc_coherent(struct device *dev, size_t size,
+@@ -1930,6 +1935,37 @@ linux_dma_alloc_coherent(struct device *dev, size_t size,
  	return (mem);
  }
  
@@ -233,7 +233,4 @@ index 87c2f8ce55b..b0613daccd8 100644
 +
  struct lkpi_devres_dmam_coherent {
  	size_t size;
- 	dma_addr_t *handle;
--- 
-2.50.1 (Apple Git-155)
-
+ 	dma_addr_t handle;

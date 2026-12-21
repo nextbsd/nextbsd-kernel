@@ -55,11 +55,11 @@ Fixes nextbsd/nextbsd-kernel#248
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- sys/compat/linsysfs/linsysfs.c | 626 ++++++++++++++++++++++++++++++++-
- 1 file changed, 608 insertions(+), 18 deletions(-)
+ sys/compat/linsysfs/linsysfs.c | 634 +++++++++++++++++++++++++++++++++
+ 1 file changed, 634 insertions(+)
 
 diff --git a/sys/compat/linsysfs/linsysfs.c b/sys/compat/linsysfs/linsysfs.c
-index 36cbbe4..15e5dde 100644
+index 449580112..16df07a15 100644
 --- a/sys/compat/linsysfs/linsysfs.c
 +++ b/sys/compat/linsysfs/linsysfs.c
 @@ -26,20 +26,30 @@
@@ -93,93 +93,71 @@ index 36cbbe4..15e5dde 100644
  #include <compat/linux/linux_util.h>
  #include <fs/pseudofs/pseudofs.h>
  
-@@ -278,14 +288,21 @@ linsysfs_fill_vgapci(PFS_FILL_ARGS)
+@@ -267,6 +277,63 @@ linsysfs_fill_vgapci(PFS_FILL_ARGS)
+ 	return (0);
+ }
  
- /*
-  * Create one DRM minor: /sys/dev/char/226:<minor> and /sys/class/drm/<name>,
-- * each with a "device" link to the PCI device directory and a "uevent", and
-- * an empty <name> entry in the PCI device's drm/ directory, which libdrm
++/*
++ * NextBSD: DRM character device major, as Linux assigns it.
++ */
++#define	LINSYSFS_DRM_MAJOR	226
++
++/*
++ * Create one DRM minor: /sys/dev/char/226:<minor> and /sys/class/drm/<name>,
 + * each with a "device" link to the device directory and a "uevent", and
 + * an empty <name> entry in the device's drm/ directory, which libdrm
-  * scans to map a minor to its /dev/dri node name.
++ * scans to map a minor to its /dev/dri node name.
 + *
 + * The link and the uevent are filled by the given functions from the given
-+ * pn_data: the PCI path passes the PCI device's pfs directory and its
-+ * device_t, the platform path (linsysfs_drm_minor_arrival) pre-formatted
-+ * strings. If nodes is not NULL, the three nodes created (or NULL) are
-+ * returned in it, so that the caller can pfs_destroy() them.
-  */
- static void
--linsysfs_create_drm_minor(device_t dev, struct pfs_node *pcidir,
--    struct pfs_node *pcidrm, struct pfs_node *chardev, struct pfs_node *drm,
--    pfs_fill_t uevent, int minor, const char *name)
++ * pn_data: the platform path (linsysfs_drm_minor_arrival) passes
++ * pre-formatted strings. If nodes is not NULL, the three nodes created (or
++ * NULL) are returned in it, so that the caller can pfs_destroy() them.
++ * (releng/15.2 creates the PCI display devices' card and render nodes
++ * itself, in linsysfs_run_bus().)
++ */
++static void
 +linsysfs_create_drm_minor(struct pfs_node *chardev, struct pfs_node *drm,
 +    struct pfs_node *devdrm, int minor, const char *name, pfs_fill_t link,
 +    void *linkdata, pfs_fill_t uevent, void *ueventdata,
 +    struct pfs_node **nodes)
- {
- 	struct pfs_node *sub_dir, *cur_file;
- 	struct pfs_node *parents[2];
-@@ -299,18 +316,25 @@ linsysfs_create_drm_minor(device_t dev, struct pfs_node *pcidir,
- 	parents[1] = drm;
- 	names[1] = name;
- 	for (i = 0; i < nitems(parents); i++) {
++{
++	struct pfs_node *sub_dir, *cur_file;
++	struct pfs_node *parents[2];
++	const char *names[2];
++	char devname[16];
++	int i;
++
++	snprintf(devname, sizeof(devname), "%d:%d", LINSYSFS_DRM_MAJOR, minor);
++	parents[0] = chardev;
++	names[0] = devname;
++	parents[1] = drm;
++	names[1] = name;
++	for (i = 0; i < nitems(parents); i++) {
 +		if (nodes != NULL)
 +			nodes[i] = NULL;
- 		if (pfs_create_dir(parents[i], &sub_dir, names[i], NULL, NULL,
- 		    NULL, 0) != 0)
- 			continue;
--		if (pfs_create_link(sub_dir, &cur_file, "device",
--		    &linsysfs_fill_vgapci, NULL, NULL, NULL, PFS_RD) == 0)
--			cur_file->pn_data = (void*)pcidir;
++		if (pfs_create_dir(parents[i], &sub_dir, names[i], NULL, NULL,
++		    NULL, 0) != 0)
++			continue;
 +		if (pfs_create_link(sub_dir, &cur_file, "device", link, NULL,
 +		    NULL, NULL, PFS_RD) == 0)
 +			cur_file->pn_data = linkdata;
- 		if (pfs_create_file(sub_dir, &cur_file, "uevent", uevent, NULL,
- 		    NULL, NULL, PFS_RD) == 0)
--			cur_file->pn_data = (void*)dev;
++		if (pfs_create_file(sub_dir, &cur_file, "uevent", uevent, NULL,
++		    NULL, NULL, PFS_RD) == 0)
 +			cur_file->pn_data = ueventdata;
 +		if (nodes != NULL)
 +			nodes[i] = sub_dir;
- 	}
--	if (pcidrm != NULL)
--		pfs_create_dir(pcidrm, NULL, name, NULL, NULL, NULL, 0);
++	}
 +	sub_dir = NULL;
 +	if (devdrm != NULL)
 +		pfs_create_dir(devdrm, &sub_dir, name, NULL, NULL, NULL, 0);
 +	if (nodes != NULL)
 +		nodes[2] = sub_dir;
- }
- 
++}
++
  #undef PCI_DEV
-@@ -447,9 +471,9 @@ linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
- 					pcidrm = NULL;
- 				/* Primary node: 226:<unit>, card<unit>. */
- 				sprintf(devname, "card%d", unit);
--				linsysfs_create_drm_minor(dev, dir, pcidrm,
--				    chardev, drm, &linsysfs_fill_uevent_drm,
--				    unit, devname);
-+				linsysfs_create_drm_minor(chardev, drm, pcidrm,
-+				    unit, devname, &linsysfs_fill_vgapci, dir,
-+				    &linsysfs_fill_uevent_drm, dev, NULL);
- 				/*
- 				 * NextBSD: render node: 226:(128+unit),
- 				 * renderD(128+unit). Linux Mesa opens
-@@ -460,10 +484,9 @@ linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
- 				 */
- 				rminor = LINSYSFS_DRM_RENDER_MINOR_BASE + unit;
- 				sprintf(devname, "renderD%d", rminor);
--				linsysfs_create_drm_minor(dev, dir, pcidrm,
--				    chardev, drm,
--				    &linsysfs_fill_uevent_drm_render, rminor,
--				    devname);
-+				linsysfs_create_drm_minor(chardev, drm, pcidrm,
-+				    rminor, devname, &linsysfs_fill_vgapci, dir,
-+				    &linsysfs_fill_uevent_drm_render, dev, NULL);
- 			}
- 		}
- 	}
-@@ -503,6 +526,566 @@ linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
+ #define PCI_DEV "pci"
+ #define DRMN_DEV "drmn"
+@@ -491,6 +558,566 @@ linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
  	return (error);
  }
  
@@ -746,7 +724,7 @@ index 36cbbe4..15e5dde 100644
  /*
   * Filler function for sys/devices/system/cpu/{online,possible,present}
   */
-@@ -566,6 +1149,7 @@ linsysfs_init(PFS_INIT_ARGS)
+@@ -554,6 +1181,7 @@ linsysfs_init(PFS_INIT_ARGS)
  	struct pfs_node *scsi;
  	struct pfs_node *devdir, *chardev;
  	struct pfs_node *kernel;
@@ -754,7 +732,7 @@ index 36cbbe4..15e5dde 100644
  	devclass_t devclass;
  	device_t dev;
  
-@@ -592,6 +1176,11 @@ linsysfs_init(PFS_INIT_ARGS)
+@@ -580,6 +1208,11 @@ linsysfs_init(PFS_INIT_ARGS)
  	/* /sys/devices/... */
  	pfs_create_dir(root, &dir, "devices", NULL, NULL, NULL, 0);
  	pfs_create_dir(dir, &pci, "pci0000:00", NULL, NULL, NULL, 0);
@@ -766,7 +744,7 @@ index 36cbbe4..15e5dde 100644
  
  	devclass = devclass_find("root");
  	if (devclass == NULL) {
-@@ -646,6 +1235,7 @@ linsysfs_uninit(PFS_INIT_ARGS)
+@@ -634,6 +1267,7 @@ linsysfs_uninit(PFS_INIT_ARGS)
  	}
  
  	linsysfs_net_uninit();
@@ -774,6 +752,3 @@ index 36cbbe4..15e5dde 100644
  
  	return (0);
  }
--- 
-2.54.0 (Apple Git-157)
-
