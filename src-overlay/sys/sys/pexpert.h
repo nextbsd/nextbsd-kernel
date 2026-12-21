@@ -81,11 +81,11 @@ typedef struct PE_Video PE_Video;
 
 /* PE_state.style: the kenv bootsplash_style. */
 #define	PE_STYLE_BLACK		0	/* "black" or unset: bg #000000, white spinner */
-#define	PE_STYLE_GREY		1	/* "grey": bg #5F6770, dark spinner */
+#define	PE_STYLE_GREY		1	/* "grey": bg #BEBEBE, dark spinner */
 
 #define	PE_STYLE_BLACK_BG	0x000000
 #define	PE_STYLE_BLACK_FG	0xFFFFFF
-#define	PE_STYLE_GREY_BG	0x5F6770
+#define	PE_STYLE_GREY_BG	0xBEBEBE
 #define	PE_STYLE_GREY_FG	0x000000
 
 #ifdef _KERNEL

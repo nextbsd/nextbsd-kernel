@@ -38,7 +38,7 @@
  *
  * All divisions are unsigned integer divisions. Colours are 0x00RRGGBB
  * with exact 8-bit components: bootsplash_style "black" (and unset) is
- * bg 0x000000 / fg 0xFFFFFF, "grey" is bg 0x5F6770 / fg 0x000000; fg is the
+ * bg 0x000000 / fg 0xFFFFFF, "grey" is bg 0xBEBEBE / fg 0x000000; fg is the
  * spinner colour. Alpha is composited as
  *
  *   out = (src * a + dst * (255 - a) + 127) / 255     per 8-bit channel.
