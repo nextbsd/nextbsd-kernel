@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH] NextBSD: bcm2835_sdhost: Pi 3 and Zero 2 W read the SD card
+ correctly
+
+bcm2835_sdhost assumed the clock behind SDCDIV is 50 MHz. It is the
+VideoCore core clock, 250 or 400 MHz. For a 50 MHz card clock sdhci
+chose "divider 0", the driver turned that into SDCDIV 1 and the card
+was clocked at core/3, 83 or 133 MHz, far above the 50 MHz of High
+Speed mode. Small reads near the start of the card worked, bulk reads
+returned corrupt data (UFS2 superblock and directory entries mangled).
+Because the host version read as 0, sdhci also used the power-of-two
+divider of SD 2.0, which cannot get from 250 MHz down to the 400 kHz
+identification clock.
+
+Ask the firmware for the core clock through the mailbox and use it as
+max_clk, refusing to attach when it cannot be read. Report host version
+3.0 so sdhci uses the even 10 bit divider, convert it to SDCDIV
+(core / (SDCDIV + 2)) and back, and keep SLOW_CARD set from reset so
+the 11 bit divider also applies in data mode as in Linux. The card
+now runs at no more than the 50 MHz it asked for.
+---
+ sys/arm/broadcom/bcm2835/bcm2835_sdhost.c | 66 +++++++++++++++++++++++++------
+ 1 file changed, 55 insertions(+), 11 deletions(-)
+
+diff --git a/sys/arm/broadcom/bcm2835/bcm2835_sdhost.c b/sys/arm/broadcom/bcm2835/bcm2835_sdhost.c
+index 2fe641e..f788a8d 100644
+--- a/sys/arm/broadcom/bcm2835/bcm2835_sdhost.c
++++ b/sys/arm/broadcom/bcm2835/bcm2835_sdhost.c
+@@ -134,6 +134,9 @@
+ 
+ #define HC_CLOCKDIVISOR_MAXVAL		0x07ff
+ 
++/* Firmware clock id of the core clock that SDCDIV divides. */
++#define BCM2835_MBOX_CLOCK_ID_CORE	0x00000004
++
+ /* Flags for HC_HOSTSTATUS register */
+ #define HC_HSTST_HAVEDATA		0x0001
+ #define HC_HSTST_ERROR_FIFO		0x0008
+@@ -220,6 +223,8 @@ struct bcm_sdhost_softc {
+ 	u_int32_t		sdhci_blockcount;
+ 
+ 	u_int32_t		sdcard_rca;
++
++	u_int32_t		core_clk;	/* Hz, SDCDIV input clock */
+ };
+ 
+ static int bcm_sdhost_probe(device_t);
+@@ -371,7 +376,13 @@ bcm_sdhost_reset(device_t dev, struct sdhci_slot *slot)
+ 		SDHCI_WRITE_PROTECT;
+ 
+ 	WR4(sc, HC_CLOCKDIVISOR, HC_CLOCKDIVISOR_MAXVAL);
+-	WR4(sc, HC_HOSTCONFIG, HC_HSTCF_INT_BUSY);
++	/*
++	 * The data mode divider is only 3 bits wide unless SLOW_CARD makes
++	 * the controller use the full 11 bit ident divider at all times, as
++	 * Linux does; a divider above 7 would otherwise be truncated and
++	 * clock the card far above what was asked for.
++	 */
++	WR4(sc, HC_HOSTCONFIG, HC_HSTCF_INT_BUSY | HC_HSTCF_SLOW_CARD);
+ }
+ 
+ static int
+@@ -396,7 +407,7 @@ bcm_sdhost_attach(device_t dev)
+ {
+ 	struct bcm_sdhost_softc *sc = device_get_softc(dev);
+ 	int rid, err;
+-	u_int default_freq;
++	uint32_t core_clk;
+ 
+ 	dprintf("%s: dev=%p sc=%p unit=%d\n",
+ 	    __func__, dev, sc, device_get_unit(dev));
+@@ -417,11 +428,27 @@ bcm_sdhost_attach(device_t dev)
+ 
+ 	sc->sdcard_rca = 0;
+ 
+-	default_freq = 50;
+ 	err = 0;
+ 
++	/*
++	 * SDCDIV divides the VideoCore core clock, which is 250 or 400 MHz
++	 * depending on config.txt and the board, not 50 MHz. Assuming 50
++	 * made sdhci pick "divider 0" for a 50 MHz card clock, which became
++	 * SDCDIV 1 and clocked the card at core/3 (83 or 133 MHz): reads
++	 * came back corrupt. Ask the firmware and refuse to guess.
++	 */
++	core_clk = 0;
++	if (bcm2835_mbox_get_clock_rate(BCM2835_MBOX_CLOCK_ID_CORE,
++	    &core_clk) != 0 || core_clk == 0) {
++		device_printf(dev, "cannot get the core clock rate from the "
++		    "firmware\n");
++		err = ENXIO;
++		goto fail;
++	}
++	sc->core_clk = core_clk;
++
+ 	if (bootverbose)
+-		device_printf(dev, "SDHCI frequency: %dMHz\n", default_freq);
++		device_printf(dev, "SDHCI frequency: %uHz\n", core_clk);
+ 
+ 	rid = 0;
+ 	sc->sc_mem_res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
+@@ -458,7 +485,8 @@ bcm_sdhost_attach(device_t dev)
+ 	sc->sc_slot.caps = 0;
+ 	sc->sc_slot.caps |= SDHCI_CAN_VDD_330;
+ 	sc->sc_slot.caps |= SDHCI_CAN_DO_HISPD;
+-	sc->sc_slot.caps |= (default_freq << SDHCI_CLOCK_BASE_SHIFT);
++	/* The 8 bit base clock field in MHz cannot hold 400 MHz: use max_clk. */
++	sc->sc_slot.max_clk = core_clk;
+ 
+ 	sc->sc_slot.quirks = 0;
+ 	sc->sc_slot.quirks |= SDHCI_QUIRK_MISSING_CAPS;
+@@ -885,7 +913,11 @@ bcm_sdhost_read_2(device_t dev, struct sdhci_slot *slot, bus_size_t off)
+ 		break;
+ 	case SDHCI_CLOCK_CONTROL:
+ 		val = RD4(sc, HC_CLOCKDIVISOR);
+-		val2 = (val << SDHCI_DIVIDER_SHIFT) |
++		/* Undo the mapping done in bcm_sdhost_write_2(). */
++		val = (val + 2) >> 1;
++		val2 = ((val & SDHCI_DIVIDER_MASK) << SDHCI_DIVIDER_SHIFT) |
++		    (((val >> SDHCI_DIVIDER_MASK_LEN) & SDHCI_DIVIDER_HI_MASK)
++		    << SDHCI_DIVIDER_HI_SHIFT) |
+ 		    SDHCI_CLOCK_CARD_EN | SDHCI_CLOCK_INT_EN |
+ 		    SDHCI_CLOCK_INT_STABLE;
+ 		dprintf("%s: SDHCI_CLOCK_CONTROL     %04x --> %04x\n",
+@@ -905,7 +937,12 @@ bcm_sdhost_read_2(device_t dev, struct sdhci_slot *slot, bus_size_t off)
+ 		break;
+ 	case SDHCI_HOST_VERSION:
+ 		dprintf("%s: SDHCI_HOST_VERSION\n", __func__);
+-		val2 = 0;
++		/*
++		 * Claim 3.0: SDCDIV is a 10 bit-class divider, and the 1.0/2.0
++		 * power-of-two divider cannot reach the 400 kHz identification
++		 * clock from a 250 MHz or faster core clock.
++		 */
++		val2 = SDHCI_SPEC_300;
+ 		break;
+ 	default:
+ 		dprintf("%s: UNKNOWN off=%08lx\n", __func__, off);
+@@ -1113,10 +1150,17 @@ bcm_sdhost_write_2(device_t dev, struct sdhci_slot *slot, bus_size_t off, uint16
+ 		break;
+ 
+ 	case SDHCI_CLOCK_CONTROL:
+-		val2 = (val & ~SDHCI_DIVIDER_MASK) >> SDHCI_DIVIDER_SHIFT;
+-		/* get crc16 errors with cdiv=0 */
+-		if (val2 == 0)
+-			val2 = 1;
++		/*
++		 * sdhci asks for a core_clk / (2 * N) card clock (N == 0 means
++		 * core_clk / 1), whereas SDCDIV gives core_clk / (SDCDIV + 2).
++		 * N == 0 is only reached when a clock of core_clk or more is
++		 * requested, which a 50 MHz card never does; SDCDIV 1 is the
++		 * fastest setting that does not get crc16 errors.
++		 */
++		val2 = ((val >> SDHCI_DIVIDER_SHIFT) & SDHCI_DIVIDER_MASK) |
++		    (((val >> SDHCI_DIVIDER_HI_SHIFT) & SDHCI_DIVIDER_HI_MASK)
++		    << SDHCI_DIVIDER_MASK_LEN);
++		val2 = (val2 > 0) ? 2 * val2 - 2 : 1;
+ 		dprintf("%s: SDHCI_CLOCK_CONTROL       %04x --> SCDIV %04x\n",
+ 		    __func__, val, val2);
+ 		WR4(sc, HC_CLOCKDIVISOR, val2);
+-- 
+2.45.0
