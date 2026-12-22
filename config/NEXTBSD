@@ -436,3 +436,9 @@ options 	CD9660_ICONV
 options 	UDF_ICONV
 options 	GEOM_PART_APM
 options 	GEOM_PART_EBR
+
+# divert(4) sockets, so pf's divert-to can hand a packet to a program and take
+# it back. Without it a divert-to rule drops what it matches. Lets a personal
+# firewall (WhiteGate) decide per program which apps may connect out
+# (nextbsd/nextbsd#1017, nextbsd-kernel#475). Inert until a pf rule diverts.
+options 	IPDIVERT
