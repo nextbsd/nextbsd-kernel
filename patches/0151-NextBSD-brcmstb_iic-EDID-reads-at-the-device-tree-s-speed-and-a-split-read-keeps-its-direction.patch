@@ -1,0 +1,172 @@
+From df1026e577d721d99c0dd6b6f615537cd99edf54 Mon Sep 17 00:00:00 2001
+From: pkgdemon <pkgdemonteam@gmail.com>
+Date: Thu, 24 Dec 2026 20:43:27 -0600
+Subject: [PATCH] NextBSD: brcmstb_iic: EDID reads at the device tree's speed,
+ and a split read keeps its direction
+
+Two changes for HDMI capture dongles whose EDID is served by a
+microcontroller (measured with a MacroSilicon MS2131 on a Pi 500+), which
+gave DRM no EDID at all, so the desktop came up at 1024x768:
+
+- EDID (0x50), the E-DDC segment pointer (0x30) and SCDC (0x54) run at the
+  device tree's 97.5 kHz. DDC/CI (0x37) stays at 50 kHz, the speed the
+  BenQ GW2260 needs. At 50 kHz none of 40 128-byte EDID reads from the
+  dongle came back intact; at 97.5 kHz half did, the rate Linux's
+  i2c-brcmstb gets on the same board.
+
+- After each chunk only the interrupt-enable bit is cleared. Writing the
+  idle control value flipped the direction to write in the middle of a
+  read split into chunks, and the dongle's data went bad from the start of
+  the next chunk. Linux leaves the register alone between chunks.
+
+A speed in the device tree that the block cannot make leaves EDID and SCDC
+at the DDC/CI speed instead of the block's 375 kHz default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/arm/broadcom/bcm2835/brcmstb_iic.c | 70 ++++++++++++++++++++++----
+ 1 file changed, 61 insertions(+), 9 deletions(-)
+
+diff --git a/sys/arm/broadcom/bcm2835/brcmstb_iic.c b/sys/arm/broadcom/bcm2835/brcmstb_iic.c
+index 594259f..32e4624 100644
+--- a/sys/arm/broadcom/bcm2835/brcmstb_iic.c
++++ b/sys/arm/broadcom/bcm2835/brcmstb_iic.c
+@@ -75,6 +75,16 @@
+ #define	CTLHI_DATAREG_4BYTE	0x40	/* data registers hold 4 bytes each */
+ 
+ #define	BSC_DDC_MAX_HZ		50000
++
++/*
++ * Targets read at the device tree's speed instead of BSC_DDC_MAX_HZ, as
++ * 8-bit addresses: the EDID (0x50), the E-DDC segment pointer (0x30) and
++ * SCDC (0x54). Only DDC/CI (0x37) needs the slower bus.
++ */
++#define	BSC_ADDR_EDID		0xa0
++#define	BSC_ADDR_SEGMENT	0x60
++#define	BSC_ADDR_SCDC		0xa8
++
+ #define	BSC_TIMEOUT_US		100000
+ #define	BSC_POLL_US		20
+ 
+@@ -99,6 +109,7 @@ struct brcmstb_iic_softc {
+ 	struct resource		*sc_mem;
+ 	struct mtx		sc_mtx;
+ 	uint32_t		sc_ctl;		/* speed bits, kept across transfers */
++	uint32_t		sc_ctl_fast;	/* the same at the device tree's speed */
+ };
+ 
+ #define	BSC_LOCK(sc)		mtx_lock(&(sc)->sc_mtx)
+@@ -124,6 +135,18 @@ brcmstb_iic_probe(device_t dev)
+ 	return (BUS_PROBE_DEFAULT);
+ }
+ 
++static bool
++brcmstb_iic_speed_known(uint32_t hz)
++{
++	u_int i;
++
++	for (i = 0; i < nitems(bsc_speeds); i++) {
++		if (bsc_speeds[i].hz == hz)
++			return (true);
++	}
++	return (false);
++}
++
+ static uint32_t
+ brcmstb_iic_speed_bits(device_t dev, uint32_t hz)
+ {
+@@ -146,7 +169,8 @@ brcmstb_iic_attach(device_t dev)
+ {
+ 	struct brcmstb_iic_softc *sc;
+ 	pcell_t freq;
+-	uint32_t ctl;
++	uint32_t ctl, fast;
++	bool fast_ok;
+ 	int rid;
+ 
+ 	sc = device_get_softc(dev);
+@@ -167,19 +191,28 @@ brcmstb_iic_attach(device_t dev)
+ 	if (OF_getencprop(ofw_bus_get_node(dev), "clock-frequency", &freq,
+ 	    sizeof(freq)) != sizeof(freq))
+ 		freq = 97500;
++	fast_ok = brcmstb_iic_speed_known(freq);
++	fast = fast_ok ? ctl | brcmstb_iic_speed_bits(dev, freq) : 0;
+ 	/*
+ 	 * The device tree asks for 97.5 kHz, which the block generates
+ 	 * accurately (measured: 96 kHz), but a monitor's DDC/CI microcontroller
+ 	 * then answers garbage: on a BenQ GW2260 every reply to a get-VCP request
+ 	 * had a corrupt length byte or was cut short, at 94 kHz and above.
+-	 * At 50 kHz all replies were intact. EDID and SCDC accesses work at any
+-	 * speed, and a 128-byte EDID takes only about 25 ms at 50 kHz, so the
+-	 * bus never runs faster than that.
++	 * At 50 kHz all replies were intact.
++	 *
++	 * EDID and SCDC keep the device tree's speed (sc_ctl_fast). An HDMI
++	 * capture dongle whose EDID is served by a microcontroller (MacroSilicon
++	 * MS2131) corrupts long reads at 50 kHz: no 128-byte read in 40 came back
++	 * intact, so DRM never got its EDID and fell back to 1024x768. At 97.5
++	 * kHz half of them were intact, the rate Linux's i2c-brcmstb gets on the
++	 * same board.
+ 	 */
+ 	if (freq > BSC_DDC_MAX_HZ)
+ 		freq = BSC_DDC_MAX_HZ;
+ 	ctl |= brcmstb_iic_speed_bits(dev, freq);
+ 	sc->sc_ctl = ctl;
++	/* A speed the block can't make leaves EDID and SCDC on the DDC/CI one. */
++	sc->sc_ctl_fast = fast_ok ? fast : ctl;
+ 	BSC_WRITE(sc, BSC_CTL, ctl);
+ 	BSC_WRITE(sc, BSC_CTLHI, CTLHI_DATAREG_4BYTE);
+ 
+@@ -254,16 +287,27 @@ static int
+ brcmstb_iic_chunk(struct brcmstb_iic_softc *sc, struct iic_msg *msg,
+     u_int off, u_int len, uint32_t cond)
+ {
+-	uint32_t word;
++	uint32_t ctl, word;
+ 	u_int i, b;
+ 	int error;
+ 	bool rd;
+ 
+ 	rd = (msg->flags & IIC_M_RD) != 0;
+ 
++	switch (msg->slave & 0xfe) {
++	case BSC_ADDR_EDID:
++	case BSC_ADDR_SEGMENT:
++	case BSC_ADDR_SCDC:
++		ctl = sc->sc_ctl_fast;
++		break;
++	default:
++		ctl = sc->sc_ctl;
++		break;
++	}
++	ctl |= rd ? CTL_DTF_READ : 0;
++
+ 	BSC_WRITE(sc, BSC_CHIP_ADDRESS, (msg->slave & 0xfe) | (rd ? 1 : 0));
+-	BSC_WRITE(sc, BSC_CTL, sc->sc_ctl | CTL_INT_EN |
+-	    (rd ? CTL_DTF_READ : 0));
++	BSC_WRITE(sc, BSC_CTL, ctl | CTL_INT_EN);
+ 	BSC_WRITE(sc, BSC_CNT, len & BSC_CNT_MASK);
+ 
+ 	if (!rd) {
+@@ -277,8 +321,16 @@ brcmstb_iic_chunk(struct brcmstb_iic_softc *sc, struct iic_msg *msg,
+ 	}
+ 
+ 	error = brcmstb_iic_run(sc, cond, false);
+-	/* The completion interrupt is never routed; keep the block quiet. */
+-	BSC_WRITE(sc, BSC_CTL, sc->sc_ctl);
++	/*
++	 * The completion interrupt is never routed; keep the block quiet. Only
++	 * the interrupt bit is cleared: the speed and direction stay, because a
++	 * transfer split into chunks is still under way, holding the bus,
++	 * between them. Writing the idle value here flipped the direction to
++	 * write in the middle of a read, and on the dongle above the data went
++	 * bad from the start of the next chunk. Linux leaves the register alone
++	 * between chunks.
++	 */
++	BSC_WRITE(sc, BSC_CTL, ctl);
+ 	if (error != 0)
+ 		return (error);
+ 
+-- 
+2.54.0 (Apple Git-157)
+
