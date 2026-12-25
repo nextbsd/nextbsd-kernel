@@ -1,0 +1,366 @@
+From bd85ac24ffd04c8f9040d41e44a02eb46723f4be Mon Sep 17 00:00:00 2001
+From: pkgdemon <pkgdemonteam@gmail.com>
+Date: Thu, 24 Dec 2026 21:05:20 -0600
+Subject: [PATCH] NextBSD: brcmstb_iic: EDID reads survive a capture dongle
+ that drops long reads
+
+An HDMI capture dongle whose EDID comes from a microcontroller (a
+MacroSilicon MS2131 on a Pi 500+) never gave DRM its EDID, so the
+desktop came up at 1024x768. Measured on the dongle:
+
+- It goes deaf for a moment every 30 ms or so and lets go of SDA mid-byte;
+  the rest of the read is 0xff. A 128-byte read (25 ms at 50 kHz) never
+  came back intact.
+- Right after a transfer it refuses its address for about 2 ms, and DRM
+  retries a refusal within a millisecond, so its second read of the EDID
+  always failed and threw the first one away.
+
+So:
+
+- EDID (0x50), the E-DDC segment pointer (0x30) and SCDC (0x54) run at the
+  device tree's 97.5 kHz; DDC/CI (0x37) stays at 50 kHz, the speed the
+  BenQ GW2260 needs.
+- An EDID read is done as 16-byte reads, each read twice and kept only
+  when both copies agree. From userland this gave 40 of 40 intact 256-byte
+  EDIDs, about 70 ms per block.
+- An EDID or SCDC transfer whose address is refused is started again after
+  2 ms, up to 10 times.
+- Between the chunks of one transfer only the interrupt-enable bit is
+  cleared; writing the idle control value flipped a split read's direction
+  to write. Linux leaves the register alone between chunks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/arm/broadcom/bcm2835/brcmstb_iic.c | 224 +++++++++++++++++++++++--
+ 1 file changed, 211 insertions(+), 13 deletions(-)
+
+diff --git a/sys/arm/broadcom/bcm2835/brcmstb_iic.c b/sys/arm/broadcom/bcm2835/brcmstb_iic.c
+index 594259f..42e92fd 100644
+--- a/sys/arm/broadcom/bcm2835/brcmstb_iic.c
++++ b/sys/arm/broadcom/bcm2835/brcmstb_iic.c
+@@ -75,9 +75,50 @@
+ #define	CTLHI_DATAREG_4BYTE	0x40	/* data registers hold 4 bytes each */
+ 
+ #define	BSC_DDC_MAX_HZ		50000
++
++/*
++ * Targets read at the device tree's speed instead of BSC_DDC_MAX_HZ, as
++ * 8-bit addresses: the EDID (0x50), the E-DDC segment pointer (0x30) and
++ * SCDC (0x54). Only DDC/CI (0x37) needs the slower bus.
++ */
++#define	BSC_ADDR_EDID		0xa0
++#define	BSC_ADDR_SEGMENT	0x60
++#define	BSC_ADDR_SCDC		0xa8
++
+ #define	BSC_TIMEOUT_US		100000
+ #define	BSC_POLL_US		20
+ 
++/*
++ * A target that is still busy with the previous transfer does not answer its
++ * address. The dongle's EDID microcontroller needs about 2 ms after a read
++ * before it answers again, and DRM reads the EDID twice in a row (detect,
++ * then get_modes), retrying a refusal within a millisecond, so the second
++ * read failed every time and threw the good EDID away. An EDID or SCDC
++ * transfer whose first chunk is refused is started again after a pause, as
++ * EEPROM drivers do ("acknowledge polling"). Busy-waits: the softc mutex is
++ * held.
++ */
++#define	BSC_NAK_RETRIES		10
++#define	BSC_NAK_DELAY_US	2000
++
++/*
++ * The same dongle also goes deaf for a moment every 30 ms or so, presumably
++ * once per captured frame, and lets go of SDA mid-byte: the rest of the read
++ * comes back as 0xff. A transfer is hit if it is on the bus at that moment, so
++ * a 128-byte EDID read (13 ms at 97.5 kHz) failed about half the time, and
++ * longer gaps between its chunks made it worse, not better. Linux sees the
++ * same dongle refuse its address now and then, never return bad data.
++ *
++ * So an EDID read (an offset write to 0x50, optionally after a segment write
++ * to 0x30, then a read) is done as reads of BSC_EDID_PIECE bytes, each read
++ * twice and kept only when both copies agree. Measured from userland on the
++ * dongle: 40 of 40 full 256-byte EDIDs came back intact, against none at 50
++ * kHz and half at 97.5 kHz in one piece. A 128-byte block takes about 70 ms
++ * instead of 13 ms.
++ */
++#define	BSC_EDID_PIECE		16
++#define	BSC_EDID_TRIES		10
++
+ /* Bus speeds the block can generate, as SCL select value and divider bit. */
+ static const struct {
+ 	uint32_t	hz;
+@@ -99,6 +140,7 @@ struct brcmstb_iic_softc {
+ 	struct resource		*sc_mem;
+ 	struct mtx		sc_mtx;
+ 	uint32_t		sc_ctl;		/* speed bits, kept across transfers */
++	uint32_t		sc_ctl_fast;	/* the same at the device tree's speed */
+ };
+ 
+ #define	BSC_LOCK(sc)		mtx_lock(&(sc)->sc_mtx)
+@@ -124,6 +166,18 @@ brcmstb_iic_probe(device_t dev)
+ 	return (BUS_PROBE_DEFAULT);
+ }
+ 
++static bool
++brcmstb_iic_speed_known(uint32_t freq)
++{
++	u_int i;
++
++	for (i = 0; i < nitems(bsc_speeds); i++) {
++		if (bsc_speeds[i].hz == freq)
++			return (true);
++	}
++	return (false);
++}
++
+ static uint32_t
+ brcmstb_iic_speed_bits(device_t dev, uint32_t hz)
+ {
+@@ -146,7 +200,8 @@ brcmstb_iic_attach(device_t dev)
+ {
+ 	struct brcmstb_iic_softc *sc;
+ 	pcell_t freq;
+-	uint32_t ctl;
++	uint32_t ctl, fast;
++	bool fast_ok;
+ 	int rid;
+ 
+ 	sc = device_get_softc(dev);
+@@ -167,19 +222,28 @@ brcmstb_iic_attach(device_t dev)
+ 	if (OF_getencprop(ofw_bus_get_node(dev), "clock-frequency", &freq,
+ 	    sizeof(freq)) != sizeof(freq))
+ 		freq = 97500;
++	fast_ok = brcmstb_iic_speed_known(freq);
++	fast = fast_ok ? ctl | brcmstb_iic_speed_bits(dev, freq) : 0;
+ 	/*
+ 	 * The device tree asks for 97.5 kHz, which the block generates
+ 	 * accurately (measured: 96 kHz), but a monitor's DDC/CI microcontroller
+ 	 * then answers garbage: on a BenQ GW2260 every reply to a get-VCP request
+ 	 * had a corrupt length byte or was cut short, at 94 kHz and above.
+-	 * At 50 kHz all replies were intact. EDID and SCDC accesses work at any
+-	 * speed, and a 128-byte EDID takes only about 25 ms at 50 kHz, so the
+-	 * bus never runs faster than that.
++	 * At 50 kHz all replies were intact.
++	 *
++	 * EDID and SCDC keep the device tree's speed (sc_ctl_fast). An HDMI
++	 * capture dongle whose EDID is served by a microcontroller (MacroSilicon
++	 * MS2131) corrupts long reads at 50 kHz: no 128-byte read in 40 came back
++	 * intact, so DRM never got its EDID and fell back to 1024x768. At 97.5
++	 * kHz half of them were intact, the rate Linux's i2c-brcmstb gets on the
++	 * same board.
+ 	 */
+ 	if (freq > BSC_DDC_MAX_HZ)
+ 		freq = BSC_DDC_MAX_HZ;
+ 	ctl |= brcmstb_iic_speed_bits(dev, freq);
+ 	sc->sc_ctl = ctl;
++	/* A speed the block can't make leaves EDID and SCDC on the DDC/CI one. */
++	sc->sc_ctl_fast = fast_ok ? fast : ctl;
+ 	BSC_WRITE(sc, BSC_CTL, ctl);
+ 	BSC_WRITE(sc, BSC_CTLHI, CTLHI_DATAREG_4BYTE);
+ 
+@@ -250,20 +314,36 @@ brcmstb_iic_run(struct brcmstb_iic_softc *sc, uint32_t cond, bool noack_ok)
+ 	return (0);
+ }
+ 
++static bool
++brcmstb_iic_fast_target(uint16_t slave)
++{
++
++	switch (slave & 0xfe) {
++	case BSC_ADDR_EDID:
++	case BSC_ADDR_SEGMENT:
++	case BSC_ADDR_SCDC:
++		return (true);
++	default:
++		return (false);
++	}
++}
++
+ static int
+ brcmstb_iic_chunk(struct brcmstb_iic_softc *sc, struct iic_msg *msg,
+     u_int off, u_int len, uint32_t cond)
+ {
+-	uint32_t word;
++	uint32_t ctl, word;
+ 	u_int i, b;
+ 	int error;
+ 	bool rd;
+ 
+ 	rd = (msg->flags & IIC_M_RD) != 0;
+ 
++	ctl = brcmstb_iic_fast_target(msg->slave) ? sc->sc_ctl_fast : sc->sc_ctl;
++	ctl |= rd ? CTL_DTF_READ : 0;
++
+ 	BSC_WRITE(sc, BSC_CHIP_ADDRESS, (msg->slave & 0xfe) | (rd ? 1 : 0));
+-	BSC_WRITE(sc, BSC_CTL, sc->sc_ctl | CTL_INT_EN |
+-	    (rd ? CTL_DTF_READ : 0));
++	BSC_WRITE(sc, BSC_CTL, ctl | CTL_INT_EN);
+ 	BSC_WRITE(sc, BSC_CNT, len & BSC_CNT_MASK);
+ 
+ 	if (!rd) {
+@@ -277,8 +357,16 @@ brcmstb_iic_chunk(struct brcmstb_iic_softc *sc, struct iic_msg *msg,
+ 	}
+ 
+ 	error = brcmstb_iic_run(sc, cond, false);
+-	/* The completion interrupt is never routed; keep the block quiet. */
+-	BSC_WRITE(sc, BSC_CTL, sc->sc_ctl);
++	/*
++	 * The completion interrupt is never routed; keep the block quiet. Only
++	 * the interrupt bit is cleared: the speed and direction stay, because a
++	 * transfer split into chunks is still under way, holding the bus,
++	 * between them. Writing the idle value here flipped the direction to
++	 * write in the middle of a read, and on the dongle above the data went
++	 * bad from the start of the next chunk. Linux leaves the register alone
++	 * between chunks.
++	 */
++	BSC_WRITE(sc, BSC_CTL, ctl);
+ 	if (error != 0)
+ 		return (error);
+ 
+@@ -293,19 +381,22 @@ brcmstb_iic_chunk(struct brcmstb_iic_softc *sc, struct iic_msg *msg,
+ 	return (0);
+ }
+ 
++/*
++ * One attempt at a transfer. *refused is set when the very first chunk was
++ * not acknowledged, so nothing beyond the target's address reached it.
++ */
+ static int
+-brcmstb_iic_transfer(device_t dev, struct iic_msg *msgs, uint32_t nmsgs)
++brcmstb_iic_transfer_once(struct brcmstb_iic_softc *sc, struct iic_msg *msgs,
++    uint32_t nmsgs, bool *refused)
+ {
+-	struct brcmstb_iic_softc *sc;
+ 	struct iic_msg *msg;
+ 	uint32_t cond, i;
+ 	u_int off, len;
+ 	bool first, last;
+ 	int error;
+ 
+-	sc = device_get_softc(dev);
+ 	error = 0;
+-	BSC_LOCK(sc);
++	*refused = false;
+ 	for (i = 0; i < nmsgs && error == 0; i++) {
+ 		msg = &msgs[i];
+ 		off = 0;
+@@ -336,9 +427,116 @@ brcmstb_iic_transfer(device_t dev, struct iic_msg *msgs, uint32_t nmsgs)
+ 				cond |= EN_NOSTOP;
+ 
+ 			error = brcmstb_iic_chunk(sc, msg, off, len, cond);
++			if (error == IIC_ENOACK && i == 0 && first)
++				*refused = true;
+ 			off += len;
+ 		} while (error == 0 && off < msg->len);
+ 	}
++	return (error);
++}
++
++/* A transfer, started again after a pause while the target refuses it. */
++static int
++brcmstb_iic_transfer_retry(struct brcmstb_iic_softc *sc, struct iic_msg *msgs,
++    uint32_t nmsgs)
++{
++	u_int attempt;
++	int error;
++	bool refused;
++
++	for (attempt = 0;; attempt++) {
++		error = brcmstb_iic_transfer_once(sc, msgs, nmsgs, &refused);
++		if (!refused || nmsgs == 0 || attempt >= BSC_NAK_RETRIES ||
++		    !brcmstb_iic_fast_target(msgs[0].slave))
++			return (error);
++		DELAY(BSC_NAK_DELAY_US);
++	}
++}
++
++/*
++ * Is this an EDID read: [segment write to 0x30,] a one-byte offset write to
++ * 0x50, then a longer read from 0x50 that stays within the 256-byte segment?
++ */
++static bool
++brcmstb_iic_is_edid_read(struct iic_msg *msgs, uint32_t nmsgs)
++{
++	struct iic_msg *off, *rd;
++
++	if (nmsgs == 3) {
++		if ((msgs[0].slave & 0xfe) != BSC_ADDR_SEGMENT ||
++		    (msgs[0].flags & (IIC_M_RD | IIC_M_NOSTART)) != 0 ||
++		    msgs[0].len != 1)
++			return (false);
++		msgs++;
++	} else if (nmsgs != 2)
++		return (false);
++	off = &msgs[0];
++	rd = &msgs[1];
++	return ((off->slave & 0xfe) == BSC_ADDR_EDID &&
++	    (off->flags & (IIC_M_RD | IIC_M_NOSTART | IIC_M_NOSTOP)) == 0 &&
++	    off->len == 1 &&
++	    (rd->slave & 0xfe) == BSC_ADDR_EDID &&
++	    (rd->flags & (IIC_M_RD | IIC_M_NOSTART | IIC_M_NOSTOP)) ==
++	    IIC_M_RD &&
++	    rd->len > BSC_EDID_PIECE &&
++	    off->buf[0] + rd->len <= 256);
++}
++
++static int
++brcmstb_iic_edid_read(struct brcmstb_iic_softc *sc, struct iic_msg *msgs,
++    uint32_t nmsgs)
++{
++	struct iic_msg m[3];
++	uint8_t a[BSC_EDID_PIECE], b[BSC_EDID_PIECE], off;
++	struct iic_msg *rd;
++	u_int base, p, len, n, t;
++	int error;
++
++	n = nmsgs - 2;			/* index of the offset write */
++	base = msgs[n].buf[0];
++	rd = &msgs[n + 1];
++	if (n == 1)
++		m[0] = msgs[0];
++	m[n] = msgs[n];
++	m[n].buf = &off;
++	m[n + 1] = *rd;
++	for (p = 0; p < rd->len; p += len) {
++		len = MIN(rd->len - p, BSC_EDID_PIECE);
++		off = base + p;
++		m[n + 1].len = len;
++		for (t = 0;; t++) {
++			m[n + 1].buf = a;
++			error = brcmstb_iic_transfer_retry(sc, m, nmsgs);
++			if (error != 0)
++				return (error);
++			DELAY(BSC_NAK_DELAY_US);
++			m[n + 1].buf = b;
++			error = brcmstb_iic_transfer_retry(sc, m, nmsgs);
++			if (error != 0)
++				return (error);
++			DELAY(BSC_NAK_DELAY_US);
++			if (memcmp(a, b, len) == 0)
++				break;
++			if (t + 1 >= BSC_EDID_TRIES)
++				return (IIC_EBUSERR);
++		}
++		memcpy(rd->buf + p, a, len);
++	}
++	return (0);
++}
++
++static int
++brcmstb_iic_transfer(device_t dev, struct iic_msg *msgs, uint32_t nmsgs)
++{
++	struct brcmstb_iic_softc *sc;
++	int error;
++
++	sc = device_get_softc(dev);
++	BSC_LOCK(sc);
++	if (brcmstb_iic_is_edid_read(msgs, nmsgs))
++		error = brcmstb_iic_edid_read(sc, msgs, nmsgs);
++	else
++		error = brcmstb_iic_transfer_retry(sc, msgs, nmsgs);
+ 	BSC_UNLOCK(sc);
+ 	return (error);
+ }
+-- 
+2.54.0 (Apple Git-157)
+
