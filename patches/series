@@ -130,4 +130,4 @@
 0147-NextBSD-sdda-SD-command-queueing-for-A2-cards.patch
 0148-NextBSD-uart-a-bad-received-byte-no-longer-spoils-the-rest-of-its-batch.patch
 0149-NextBSD-rp1_uart-the-Pi-5-s-GPIO14-15-UART-works-and-can-be-a-console.patch
-0151-NextBSD-brcmstb_iic-EDID-reads-at-the-device-tree-s-speed-and-a-split-read-keeps-its-direction.patch
+0151-NextBSD-brcmstb_iic-EDID-reads-survive-a-capture-dongle-that-drops-long-reads.patch
