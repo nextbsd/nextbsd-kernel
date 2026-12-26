@@ -193,6 +193,38 @@ PE_boot_display(void)
 }
 
 /*
+ * NextBSD (E93): see <sys/pexpert.h>. The text-boot checks are
+ * PE_late_console_fb()'s, so a driver that adopts the mode here and then
+ * enters graphics there agrees with it.
+ */
+bool
+PE_boot_video_mode(uint32_t *width, uint32_t *height)
+{
+	const struct nbsd_boot_video *bv;
+
+	if (!PE_state.initialized || pe_requested_display != GRAPHICS_MODE)
+		return (false);
+	if ((boothowto & (RB_SINGLE | RB_VERBOSE | RB_ASKNAME | RB_SERIAL |
+	    RB_MULTIPLE)) != 0 || PE_serial_console_requested())
+		return (false);
+	bv = PE_state.boot_video;
+	if (bv != NULL) {
+		if (bv->v_display != NBSD_BOOT_VIDEO_GRAPHICS ||
+		    bv->v_width == 0 || bv->v_height == 0)
+			return (false);
+		*width = bv->v_width;
+		*height = bv->v_height;
+		return (true);
+	}
+	if (pe_boot_display != GRAPHICS_MODE || PE_state.video.v_width == 0 ||
+	    PE_state.video.v_height == 0)
+		return (false);
+	*width = PE_state.video.v_width;
+	*height = PE_state.video.v_height;
+	return (true);
+}
+
+/*
  * xnu pe_init.c PE_initialize_console(), without the serial-console switch:
  * NextBSD's console list (cn_devlist) is not changed here.
  */
