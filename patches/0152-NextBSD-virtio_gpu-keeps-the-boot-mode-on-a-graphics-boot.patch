@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Fri, 25 Dec 2026 19:29:45 -0600
+Subject: [PATCH] NextBSD: virtio_gpu keeps the boot mode on a graphics boot
+
+loader.efi chooses the display mode once and draws the boot splash in it
+(E93, nextbsd/nextbsd#1062).  virtio_gpu then sized its resource and
+scanout from GET_DISPLAY_INFO, the display's preferred size, so the host
+resized the display under the splash: on a UTM VM whose firmware lights
+800x600, the window jumped to 1280x800 when this driver attached, ten
+seconds into the boot.
+
+On a graphics boot the resource and the scanout now take the booter's
+width and height from the boot video record (PE_boot_video_mode()), and
+the stride is the resource's own, width * 4.  The mode stays the booter's
+until a display driver sets its own: VirtIOGraphics' DRM driver reads
+the display's modes itself and picks the preferred one, as before.  It
+adopts the running device (patch 0112) and replaces this resource with
+its own at its first mode, whatever this resource's size.  Since the
+splash geometry in the record was computed for the booter's mode, the
+splash this driver pre-fills (patch 0099) now lines up with it as well.
+
+A text boot (-v, -s, -a, a serial console, a record that says text), and
+a second adapter whose firmware framebuffer is the console, keep the
+display's size.
+
+Part of nextbsd/nextbsd#1072 (E93, nextbsd/nextbsd#1060).
+---
+ sys/dev/virtio/gpu/virtio_gpu.c | 52 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/virtio/gpu/virtio_gpu.c b/sys/dev/virtio/gpu/virtio_gpu.c
+index 24e2cf8..b78eaa7 100644
+--- a/sys/dev/virtio/gpu/virtio_gpu.c
++++ b/sys/dev/virtio/gpu/virtio_gpu.c
+@@ -145,6 +145,7 @@ static vd_setpixel_t		vtgpu_fb_setpixel;
+ static vd_bitblt_argb_t		vtgpu_fb_bitblt_argb;
+ static pe_fb_flush_t		vtgpu_pe_flush;
+ static bool			vtgpu_other_firmware_fb(device_t);
++static void			vtgpu_adopt_boot_mode(struct vtgpu_softc *);
+ 
+ static struct vt_driver vtgpu_fb_driver = {
+ 	.vd_name = "virtio_gpu",
+@@ -379,6 +380,16 @@ vtgpu_attach(device_t dev)
+ 		goto fail;
+ 	}
+ 
++	/*
++	 * NextBSD (E93): on a graphics boot the scanout keeps the booter's
++	 * mode, not the display's preferred size; see
++	 * vtgpu_adopt_boot_mode().  Not when another adapter's firmware
++	 * framebuffer is the console: that mode is not this display's.
++	 */
++	console = !vtgpu_other_firmware_fb(dev);
++	if (console)
++		vtgpu_adopt_boot_mode(sc);
++
+ 	/*
+ 	 * TODO: This doesn't need to be contigmalloc as we
+ 	 * can use scatter-gather lists.
+@@ -394,7 +405,6 @@ vtgpu_attach(device_t dev)
+ 	 * here, on this buffer, as bcm2835_fbd does on the Pi.  Not when
+ 	 * another adapter's firmware framebuffer is the console.
+ 	 */
+-	console = !vtgpu_other_firmware_fb(dev);
+ 	if (console && !PE_graphics_console_active())
+ 		PE_late_console_fb(&sc->vtgpu_fb_info);
+ 
+@@ -469,6 +479,46 @@ fail:
+ 	return (error);
+ }
+ 
++/*
++ * NextBSD (E93): the booter (loader.efi) chose the display mode once and
++ * drew the boot splash in it.  As on a Mac, where nothing changes the
++ * booter's mode until WindowServer sets its own, this driver sizes its
++ * resource and scanout from the boot video record, not from the display's
++ * preferred mode (GET_DISPLAY_INFO), so the host does not resize the
++ * display under the splash.  The DRM driver reads the display's modes
++ * itself and sets the one it wants.
++ *
++ * Only on a graphics boot (PE_boot_video_mode()); a text boot (-v, -s, a
++ * serial console, a loader record that says text) keeps the display's
++ * size.  The stride is the resource's own, width * 4: the scanout is this
++ * driver's shadow buffer, not the firmware's framebuffer.
++ */
++#define	VTGPU_BOOT_MODE_MAX	8192
++
++static void
++vtgpu_adopt_boot_mode(struct vtgpu_softc *sc)
++{
++	uint32_t width, height;
++
++	if (!PE_boot_video_mode(&width, &height))
++		return;
++	if (width > VTGPU_BOOT_MODE_MAX || height > VTGPU_BOOT_MODE_MAX)
++		return;
++	if ((int)width == sc->vtgpu_fb_info.fb_width &&
++	    (int)height == sc->vtgpu_fb_info.fb_height)
++		return;
++	device_printf(sc->vtgpu_dev, "keeping the boot mode %ux%u "
++	    "(display %dx%d)\n", width, height, sc->vtgpu_fb_info.fb_width,
++	    sc->vtgpu_fb_info.fb_height);
++	sc->vtgpu_fb_info.fb_name = device_get_nameunit(sc->vtgpu_dev);
++	sc->vtgpu_fb_info.fb_width = width;
++	sc->vtgpu_fb_info.fb_height = height;
++	sc->vtgpu_fb_info.fb_bpp = 32;
++	sc->vtgpu_fb_info.fb_depth = 32;
++	sc->vtgpu_fb_info.fb_stride = width * 4;
++	sc->vtgpu_fb_info.fb_size = sc->vtgpu_fb_info.fb_stride * height;
++}
++
+ /*
+  * NextBSD (E19): true when the loader handed the kernel a firmware (EFI GOP)
+  * framebuffer that is not this device's.  virtio-gpu-pci has no framebuffer
+-- 
+2.54.0 (Apple Git-157)
+

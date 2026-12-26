@@ -155,6 +155,18 @@ bool	PE_graphics_console_active(void);
 int	PE_boot_display(void);
 
 /*
+ * NextBSD (E93): the display mode the booter chose, on a graphics boot.
+ * True, with its size, when the loader's record asked for graphics (with
+ * or without a linear framebuffer; without a record, when cninit entered
+ * graphics on the EFI framebuffer) and nothing made this a text boot (-v,
+ * -s, -a, a serial console). A display driver that creates its own
+ * scanout (virtio_gpu) sizes it from this instead of the display's
+ * preferred mode, so the mode stays the booter's until the display server
+ * sets its own. False on a text boot.
+ */
+bool	PE_boot_video_mode(uint32_t *width, uint32_t *height);
+
+/*
  * vt(4) glue (NextBSD).
  *
  * PE_boot_console_fb(): vt_fb_init() offers each framebuffer it brings up
