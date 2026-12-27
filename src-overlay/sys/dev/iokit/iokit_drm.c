@@ -36,6 +36,10 @@
  * The device_t is queued as a pointer and the registry only compares it
  * against its id map, so a device that detaches meanwhile matches nothing.
  *
+ * The same message also goes to the device's IOFramebuffer entry
+ * (iokit_graphics.c, #1066), so a client that found the display device by
+ * matching IOFramebuffer can follow its connectors there.
+ *
  * Nothing here prints: a normal boot stays silent on the console.
  */
 
@@ -50,6 +54,8 @@
 #include <sys/eventhandler.h>
 #include <sys/taskqueue.h>
 #include <sys/ioregistry.h>
+
+#include <dev/iokit/iokit_graphics.h>
 
 /* Darwin's kIOMessageServicePropertyChange; == IOKIT_NOTIFY_MSG_SERVICE_
  * PROPERTY_CHANGE in <sys/mach/iokit_notify.h> (not included: no Mach
@@ -95,6 +101,9 @@ iokit_drm_deliver(void *arg __unused, int pending __unused)
 	while ((ev = STAILQ_FIRST(&drain)) != NULL) {
 		STAILQ_REMOVE_HEAD(&drain, link);
 		ioreg_message_device(ev->dev, IOKIT_DRM_MSG_PROPERTY_CHANGE,
+		    ev->connector_id, ev->property_id, ev->devnode);
+		/* And to the device's IOFramebuffer entry (#1066). */
+		iokit_graphics_message(ev->dev, IOKIT_DRM_MSG_PROPERTY_CHANGE,
 		    ev->connector_id, ev->property_id, ev->devnode);
 		free(ev, M_IOKITDRM);
 	}
