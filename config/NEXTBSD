@@ -442,3 +442,10 @@ options 	GEOM_PART_EBR
 # firewall (WhiteGate) decide per program which apps may connect out
 # (nextbsd/nextbsd#1017, nextbsd-kernel#475). Inert until a pf rule diverts.
 options 	IPDIVERT
+
+# One console, no virtual terminals, as on xnu (E93, nextbsd/nextbsd#1076).
+# vt(4) keeps a single window, ttyv0, the screen's text console; there is
+# nothing to switch to (Ctrl+Alt+Fn), and patch 0154 takes away the VT mode
+# and switching ioctls. A display server takes the screen by becoming DRM
+# master (#1073).
+options 	VT_MAXWINDOWS=1

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Sun, 27 Dec 2026 19:27:48 -0600
+Subject: [PATCH] NextBSD: vt(4) is one console, with no VT mode or switching
+ ioctls
+
+nextbsd/nextbsd#1076, stage 1. xnu has one console and no virtual
+terminals; WindowServer owns the screen through its framebuffer. With
+#1073 a NextBSD display server takes the screen by becoming DRM master,
+and the kernel config keeps one vt window (VT_MAXWINDOWS=1), so the VT
+mode, switching and I/O-privilege ioctls go: KDSETMODE, KDENABIO,
+KDDISABIO, VT_ACTIVATE, VT_WAITACTIVE, VT_SETMODE, VT_RELDISP,
+VT_LOCKSWITCH and VT_OPENQRY return ENOTTY, and KDGETMODE always reports
+KD_TEXT. Keyboard, keymap, font and history ioctls stay.
+
+Bare-metal X (XLibre's syscons console driver) and Gershwin on it stop
+working until nextbsd/nextbsd#1126 gives XLibre a NextBSD console driver.
+---
+diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
+index 4e9255b..f2bd5f8 100644
+--- a/sys/dev/vt/vt_core.c
++++ b/sys/dev/vt/vt_core.c
+@@ -2862,6 +2862,26 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ skip_thunk:
+ #endif
+ 
++	/*
++	 * NextBSD (E93, nextbsd/nextbsd#1076): one console, no virtual
++	 * terminals, as on xnu. A display server takes the screen by becoming
++	 * DRM master (#1073), not with a VT mode, and there is no other window
++	 * to switch to, so the VT mode, switching and I/O-privilege ioctls are
++	 * gone. Keyboard, keymap, font and history ioctls stay.
++	 */
++	switch (cmd) {
++	case KDSETMODE:
++	case KDENABIO:
++	case KDDISABIO:
++	case VT_ACTIVATE:
++	case VT_WAITACTIVE:
++	case VT_SETMODE:
++	case VT_RELDISP:
++	case VT_LOCKSWITCH:
++	case VT_OPENQRY:
++		return (ENOTTY);
++	}
++
+ 	switch (cmd) {
+ 	case KDSETRAD:		/* set keyboard repeat & delay rates (old) */
+ 		if (*(int *)data & ~0x7f)
+@@ -2974,8 +2994,8 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ 		return (error);
+ 	}
+ 	case KDGETMODE:
+-		*(int *)data = (vw->vw_flags & VWF_GRAPHICS) ?
+-		    KD_GRAPHICS : KD_TEXT;
++		/* NextBSD (#1076): the console is always text to its users. */
++		*(int *)data = KD_TEXT;
+ 		return (0);
+ 	case KDGKBMODE: {
+ 		error = 0;
