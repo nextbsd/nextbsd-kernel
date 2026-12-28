@@ -265,6 +265,15 @@ struct _device;
 struct nvlist;
 uint64_t ioreg_publish_virtual(struct _device *parent, const char *name,
 	    const char *classname, struct nvlist *props);
+/*
+ * ioreg_publish_virtual_under() is ioreg_publish_virtual() with a live
+ * virtual entry as the parent, given by its registry id: IODisplay under
+ * IOFramebuffer (nextbsd/nextbsd#1058). Returns 0, and frees `props`, if
+ * `parent_id` is not a live virtual entry. The caller retires the children
+ * before their parent; the registry doesn't cascade.
+ */
+uint64_t ioreg_publish_virtual_under(uint64_t parent_id, const char *name,
+	    const char *classname, struct nvlist *props);
 int	ioreg_retire_virtual(uint64_t id);
 
 /*

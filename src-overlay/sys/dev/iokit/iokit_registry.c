@@ -1803,6 +1803,51 @@ ioreg_publish_virtual(device_t parent, const char *name, const char *classname,
 }
 
 /*
+ * ioreg_publish_virtual_under: see sys/ioregistry.h. The parent must be a
+ * live virtual entry; the child's path is the parent's path plus its name.
+ */
+uint64_t
+ioreg_publish_virtual_under(uint64_t parent_id, const char *name,
+    const char *classname, nvlist_t *props)
+{
+	struct ioreg_ent *p, *e;
+	char *ppath;
+	uint64_t id;
+
+	if (name == NULL || name[0] == '\0' || classname == NULL ||
+	    classname[0] == '\0') {
+		if (props != NULL)
+			nvlist_destroy(props);
+		return (0);
+	}
+	if (props != NULL && nvlist_error(props) != 0) {
+		nvlist_destroy(props);
+		props = NULL;
+	}
+
+	ppath = malloc(IOREG_PATH_MAX, M_IOREG, M_WAITOK | M_ZERO);
+	sx_xlock(&ioreg_lock);
+	p = ioreg_find_id_locked(parent_id);
+	if (p == NULL || p->kind != IOREG_KIND_VIRTUAL ||
+	    p->state != IOREG_STATE_LIVE) {
+		sx_xunlock(&ioreg_lock);
+		free(ppath, M_IOREG);
+		if (props != NULL)
+			nvlist_destroy(props);
+		return (0);
+	}
+	strlcpy(ppath, p->virt->node.path, IOREG_PATH_MAX);
+	e = ioreg_virt_insert_locked(parent_id, ppath, name, classname, props,
+	    false);
+	id = e->id;
+	sx_xunlock(&ioreg_lock);
+	free(ppath, M_IOREG);
+
+	ioreg_virt_arrive(id);
+	return (id);
+}
+
+/*
  * ioreg_retire_virtual: see sys/ioregistry.h. DEPART is sent directly, as for
  * a newbus detach; a still-queued ARRIVE for the id is dropped at flush time
  * because the entry is no longer live.
