@@ -133,3 +133,4 @@
 0158-NextBSD-the-console-draws-when-its-text-changes-not-on-a-timer.patch
 0159-NextBSD-the-console-terminal-changes-text-through-the-video-console-s-gc_ops.patch
 0160-NextBSD-vt-4-renders-the-video-console-s-terminal.patch
+0161-NextBSD-vt-4-has-no-window-layer.patch

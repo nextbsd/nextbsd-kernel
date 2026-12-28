@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Sun, 27 Dec 2026 22:07:54 -0600
+Subject: [PATCH] NextBSD: vt(4) has no window layer
+
+nextbsd/nextbsd#1076, stage 2, renderer step (c). xnu has one console
+screen. Since 0156 and 0157, NextBSD's vt(4) has had one window that is
+never switched, and since 0160 its terminal is the video console's. This
+removes what was left of the window layer:
+
+- vt_allocate_window() and the per-window loops in vt_upgrade(),
+  vt_resize() and the CPU-logo teardown. They work on the console window
+  directly. The console window gets its tty node once, in vt_upgrade(),
+  under the same name.
+- vt(4)'s own text callbacks (cursor, putchar, fill, copy, pre/post
+  input). The video console's terminal sends text to vt_gc_ops, so
+  vt_termclass now has only what is not drawing.
+- VWF_VTYLOCK, VWF_GRAPHICS (nothing sets it since 0156),
+  VWF_SWWAIT_REL/ACQ, IS_VT_PROC_MODE, VT_NWINDOWS and the window-switch
+  condition variable.
+- VT_GETACTIVE, VT_GETINDEX and CONS_GETINFO's m_num now answer 1, and
+  VT_GETMODE answers VT_AUTO, for programs that still ask.
+- The stale "25 Hz timer" comment (0158 removed the timer).
+
+struct vt_device and struct vt_window keep their layout. drm-kmod's
+vt_drmfb draws through the window it is handed (vw_buf, vw_font,
+vw_draw_area) and reads vd_grabwindow. None of the fields it uses change,
+so the graphics kexts need no change. The fields nothing uses any more
+are marked "unused (kext layout)". The window's vtbuf stays the console's
+text store (xnu's gc_buffer), which the screen is redrawn from when a
+display server gives it back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/dev/vt/vt.h          |  32 +++----
+ sys/dev/vt/vt_core.c     | 184 +++++++++------------------------------
+ sys/dev/vt/vt_cpulogos.c |  51 +++++------
+ 3 files changed, 77 insertions(+), 190 deletions(-)
+
+diff --git a/sys/dev/vt/vt.h b/sys/dev/vt/vt.h
+index bfe61a94..f34721d5 100644
+--- a/sys/dev/vt/vt.h
++++ b/sys/dev/vt/vt.h
+@@ -66,12 +66,13 @@
+ #define	VT_CONSWINDOW	0
+ /*
+  * NextBSD (E93, nextbsd/nextbsd#1076): one console, no virtual terminals,
+- * as on xnu. Only window 0 (ttyv0) is created. vd_windows[] keeps
+- * VT_MAXWINDOWS slots so struct vt_device has the same layout for kexts
+- * built against it (drm-kmod's drmfb); the others stay NULL, and a switch
+- * to one fails with EINVAL.
++ * as on xnu. The console window (window 0, the video console's terminal)
++ * is the only window and is never switched. struct vt_device and struct
++ * vt_window keep their layout for kexts built against them (drm-kmod's
++ * vt_drmfb draws through the window it is handed): vd_windows[] keeps
++ * VT_MAXWINDOWS slots with only slot 0 set, and the fields marked
++ * "unused" below are never read or written.
+  */
+-#define	VT_NWINDOWS	1
+ 
+ #if defined(SC_TWOBUTTON_MOUSE) || defined(VT_TWOBUTTON_MOUSE)
+ #define VT_MOUSE_PASTEBUTTON	MOUSE_BUTTON3DOWN	/* right button */
+@@ -128,7 +129,7 @@ struct vt_pastebuf {
+ struct vt_device {
+ 	struct vt_window	*vd_windows[VT_MAXWINDOWS]; /* (c) Windows. */
+ 	struct vt_window	*vd_curwindow;	/* (d) Current window. */
+-	struct vt_window	*vd_savedwindow;/* (?) Saved for suspend. */
++	struct vt_window	*vd_savedwindow;/* unused (kext layout) */
+ 	struct vt_window	*vd_grabwindow;	/* (?) Saved before cngrab. */
+ 	struct vt_pastebuf	 vd_pastebuf;	/* (?) Copy/paste buf. */
+ 	const struct vt_driver	*vd_driver;	/* (c) Graphics driver. */
+@@ -151,7 +152,7 @@ struct vt_device {
+ 	vt_axis_t		 vd_height;	/* (?) Screen height. */
+ 	size_t			 vd_transpose;	/* (?) Screen offset in FB */
+ 	struct mtx		 vd_lock;	/* Per-device lock. */
+-	struct cv		 vd_winswitch;	/* (d) Window switch notify. */
++	struct cv		 vd_winswitch;	/* unused (kext layout) */
+ 	struct callout		 vd_timer;	/* (d) Display timer. */
+ 	volatile unsigned int	 vd_timer_armed;/* (?) Display timer started.*/
+ 	int			 vd_flags;	/* (d) Device flags. */
+@@ -302,7 +303,7 @@ struct vt_window {
+ 	struct vt_buf		 vw_buf;	/* (u) Screen buffer. */
+ 	struct vt_font		*vw_font;	/* (d) Graphical font. */
+ 	term_rect_t		 vw_draw_area;	/* (?) Drawable area. */
+-	unsigned int		 vw_number;	/* (c) Window number. */
++	unsigned int		 vw_number;	/* (c) Window number: 0. */
+ 	int			 vw_kbdmode;	/* (?) Keyboard mode. */
+ 	int			 vw_prev_kbdmode;/* (?) Previous mode. */
+ 	int			 vw_kbdstate;	/* (?) Keyboard state. */
+@@ -314,17 +315,13 @@ struct vt_window {
+ #define	VWF_OPENED	0x2	/* TTY in use. */
+ #define	VWF_SCROLL	0x4	/* Keys influence scrollback. */
+ #define	VWF_CONSOLE	0x8	/* Kernel message console window. */
+-#define	VWF_VTYLOCK	0x10	/* Prevent window switch. */
+ #define	VWF_MOUSE_HIDE	0x20	/* Disable mouse events processing. */
+ #define	VWF_READY	0x40	/* Window fully initialized. */
+-#define	VWF_GRAPHICS	0x80	/* Window in graphics mode (KDSETMODE). */
+-#define	VWF_SWWAIT_REL	0x10000	/* Program wait for VT acquire is done. */
+-#define	VWF_SWWAIT_ACQ	0x20000	/* Program wait for VT release is done. */
+-	pid_t			 vw_pid;	/* Terminal holding process */
+-	struct proc		*vw_proc;
+-	struct vt_mode		 vw_smode;	/* switch mode */
+-	struct timeout_task	 vw_timeout_task_dead;
+-	struct vt_window	*vw_switch_to;
++	pid_t			 vw_pid;	/* unused (kext layout) */
++	struct proc		*vw_proc;	/* unused (kext layout) */
++	struct vt_mode		 vw_smode;	/* unused (kext layout) */
++	struct timeout_task	 vw_timeout_task_dead; /* unused (kext layout) */
++	struct vt_window	*vw_switch_to;	/* unused (kext layout) */
+ 	int			 vw_bell_pitch;	/* (?) Bell pitch */
+ 	sbintime_t		 vw_bell_duration; /* (?) Bell duration */
+ };
+@@ -333,7 +330,6 @@ struct vt_window {
+ #define	VT_PROCESS	1		/* switching controlled by prog */
+ #define	VT_KERNEL	255		/* switching controlled in kernel */
+ 
+-#define	IS_VT_PROC_MODE(vw)	((vw)->vw_smode.mode == VT_PROCESS)
+ 
+ /*
+  * Per-device driver routines.
+diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
+index 6c234266..41b92d2e 100644
+--- a/sys/dev/vt/vt_core.c
++++ b/sys/dev/vt/vt_core.c
+@@ -71,12 +71,6 @@ static int vtterm_cngrab_noswitch(struct vt_device *, struct vt_window *);
+ static int vtterm_cnungrab_noswitch(struct vt_device *, struct vt_window *);
+ 
+ static tc_bell_t	vtterm_bell;
+-static tc_cursor_t	vtterm_cursor;
+-static tc_putchar_t	vtterm_putchar;
+-static tc_fill_t	vtterm_fill;
+-static tc_copy_t	vtterm_copy;
+-static tc_pre_input_t	vtterm_pre_input;
+-static tc_post_input_t	vtterm_post_input;
+ static tc_param_t	vtterm_param;
+ static tc_done_t	vtterm_done;
+ 
+@@ -92,12 +86,10 @@ static tc_mmap_t	vtterm_mmap;
+ 
+ static const struct terminal_class vt_termclass = {
+ 	.tc_bell	= vtterm_bell,
+-	.tc_cursor	= vtterm_cursor,
+-	.tc_putchar	= vtterm_putchar,
+-	.tc_fill	= vtterm_fill,
+-	.tc_copy	= vtterm_copy,
+-	.tc_pre_input	= vtterm_pre_input,
+-	.tc_post_input	= vtterm_post_input,
++	/*
++	 * NextBSD (#1076): no text callbacks. The video console's terminal
++	 * sends text changes to vt_gc_ops; this class gets the rest.
++	 */
+ 	.tc_param	= vtterm_param,
+ 	.tc_done	= vtterm_done,
+ 
+@@ -112,21 +104,12 @@ static const struct terminal_class vt_termclass = {
+ 	.tc_mmap	= vtterm_mmap,
+ };
+ 
+-/*
+- * Use a constant timer of 25 Hz to redraw the screen.
+- *
+- * XXX: In theory we should only fire up the timer when there is really
+- * activity. Unfortunately we cannot always start timers. We really
+- * don't want to process kernel messages synchronously, because it
+- * really slows down the system.
+- */
+-
+ /* Bell pitch/duration. */
+ #define	VT_BELLDURATION	(SBT_1S / 20)
+ #define	VT_BELLPITCH	800
+ 
+-#define	VT_UNIT(vw)	((vw)->vw_device->vd_unit * VT_MAXWINDOWS + \
+-			(vw)->vw_number)
++/* NextBSD (#1076): one window per device, so the unit is the device's. */
++#define	VT_UNIT(vw)	((vw)->vw_device->vd_unit * VT_MAXWINDOWS)
+ 
+ static SYSCTL_NODE(_kern, OID_AUTO, vt, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+     "vt(4) parameters");
+@@ -294,7 +277,6 @@ vt_update_static(void *dummy)
+ 
+ 	mtx_init(&main_vd->vd_lock, "vtdev", NULL, MTX_DEF);
+ 	mtx_init(&main_vd->vd_flush_lock, "vtdev flush", NULL, MTX_DEF);
+-	cv_init(&main_vd->vd_winswitch, "vtwswt");
+ }
+ 
+ /*
+@@ -1120,37 +1102,6 @@ static const struct vc_renderer vt_renderer = {
+ };
+ VC_RENDERER(vt_renderer);
+ 
+-static void
+-vtterm_cursor(struct terminal *tm __unused, const term_pos_t *p)
+-{
+-
+-	gc_update_cursor(p);
+-}
+-
+-static void
+-vtterm_putchar(struct terminal *tm __unused, const term_pos_t *p,
+-    term_char_t c)
+-{
+-
+-	gc_paint_char(p, c);
+-}
+-
+-static void
+-vtterm_fill(struct terminal *tm __unused, const term_rect_t *r,
+-    term_char_t c)
+-{
+-
+-	gc_clear_rect(r, c);
+-}
+-
+-static void
+-vtterm_copy(struct terminal *tm __unused, const term_rect_t *r,
+-    const term_pos_t *p)
+-{
+-
+-	gc_copy_rect(r, p);
+-}
+-
+ static void
+ vtterm_param(struct terminal *tm, int cmd, unsigned int arg)
+ {
+@@ -1590,20 +1541,6 @@ vt_flush(struct vt_device *vd)
+ 	return (0);
+ }
+ 
+-static void
+-vtterm_pre_input(struct terminal *tm __unused)
+-{
+-
+-	gc_lock();
+-}
+-
+-static void
+-vtterm_post_input(struct terminal *tm __unused)
+-{
+-
+-	gc_unlock();
+-}
+-
+ static void
+ vtterm_done(struct terminal *tm)
+ {
+@@ -2259,12 +2196,8 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
+ 	vw = vd->vd_curwindow;
+ 	vf = vw->vw_font;
+ 
+-	if (vw->vw_flags & (VWF_MOUSE_HIDE | VWF_GRAPHICS))
+-		/*
+-		 * Either the mouse is disabled, or the window is in
+-		 * "graphics mode". The graphics mode is usually set by
+-		 * an X server, using the KDSETMODE ioctl.
+-		 */
++	if (vw->vw_flags & VWF_MOUSE_HIDE)
++		/* The mouse is disabled. */
+ 		return;
+ 
+ 	if (vf == NULL)	/* Text mode. */
+@@ -2866,7 +2799,7 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ 			mtx_unlock(&Giant);
+ 		}
+ 
+-		vi->m_num = vd->vd_curwindow->vw_number + 1;
++		vi->m_num = 1;		/* NextBSD (#1076): the one window */
+ 		vi->mk_keylock = vw->vw_kbdstate & LOCK_MASK;
+ 		/* XXX: other fields! */
+ 		return (0);
+@@ -2980,56 +2913,32 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ 		}
+ 		mtx_unlock(&Giant);
+ 		return (error);
++	/*
++	 * NextBSD (#1076): one console window, never switched, as on xnu.
++	 * The read-only queries still answer, for programs that ask: window
++	 * 1 is active, and the switcher mode is VT_AUTO.
++	 */
+ 	case VT_GETACTIVE:
+-		*(int *)data = vd->vd_curwindow->vw_number + 1;
+-		return (0);
+ 	case VT_GETINDEX:
+-		*(int *)data = vw->vw_number + 1;
+-		return (0);
+-	case VT_GETMODE:	/* get screen switcher mode */
+-		bcopy(&vw->vw_smode, data, sizeof(struct vt_mode));
++		*(int *)data = 1;
+ 		return (0);
++	case VT_GETMODE: {	/* get screen switcher mode */
++		struct vt_mode *mode = (struct vt_mode *)data;
+ 
++		bzero(mode, sizeof(*mode));
++		mode->mode = VT_AUTO;
++		return (0);
+ 	}
+ 
+-	return (ENOIOCTL);
+-}
+-
+-static struct vt_window *
+-vt_allocate_window(struct vt_device *vd, unsigned int window)
+-{
+-	struct vt_window *vw;
+-	struct terminal *tm;
+-	term_pos_t size;
+-	struct winsize wsz;
+-
+-	vw = malloc(sizeof *vw, M_VT, M_WAITOK|M_ZERO);
+-	vw->vw_device = vd;
+-	vw->vw_number = window;
+-	vw->vw_kbdmode = K_XLATE;
+-
+-	if ((vd->vd_flags & VDF_TEXTMODE) == 0) {
+-		vw->vw_font = vtfont_ref(vt_font_assigned);
+-		vt_compute_drawable_area(vw);
+ 	}
+ 
+-	vt_termsize(vd, vw->vw_font, &size);
+-	vt_winsize(vd, vw->vw_font, &wsz);
+-	tm = vw->vw_terminal = terminal_alloc(&vt_termclass, vw);
+-	vw->vw_buf.vb_terminal = tm;	/* must be set before vtbuf_init() */
+-	vtbuf_init(&vw->vw_buf, &size);
+-
+-	terminal_set_winsize(tm, &wsz);
+-	vd->vd_windows[window] = vw;
+-
+-	return (vw);
++	return (ENOIOCTL);
+ }
+ 
+ void
+ vt_upgrade(struct vt_device *vd)
+ {
+ 	struct vt_window *vw;
+-	unsigned int i;
+ 	int register_handlers;
+ 
+ 	if (!vty_enabled(VTY_VT))
+@@ -3037,27 +2946,21 @@ vt_upgrade(struct vt_device *vd)
+ 	if (main_vd->vd_driver == NULL)
+ 		return;
+ 
+-	for (i = 0; i < VT_NWINDOWS; i++) {
+-		vw = vd->vd_windows[i];
+-		if (vw == NULL) {
+-			/* New window. */
+-			vw = vt_allocate_window(vd, i);
+-		}
+-		if (!(vw->vw_flags & VWF_READY)) {
+-			terminal_maketty(vw->vw_terminal, "v%r", VT_UNIT(vw));
+-			vw->vw_flags |= VWF_READY;
+-			if (vw->vw_flags & VWF_CONSOLE) {
+-				/* For existing console window. */
++	/*
++	 * NextBSD (#1076): the console window is the only window, as xnu
++	 * has one console screen. It exists from the start (vt_conswindow);
++	 * here it gets its tty node, once.
++	 */
++	vw = &vt_conswindow;
++	if (!(vw->vw_flags & VWF_READY)) {
++		terminal_maketty(vw->vw_terminal, "v%r", VT_UNIT(vw));
++		vw->vw_flags |= VWF_READY;
+ #ifdef DEV_SPLASH
+-				EVENTHANDLER_REGISTER(shutdown_pre_sync,
+-				    vt_shutdown_splash, vw, SHUTDOWN_PRI_DEFAULT + 1);
++		EVENTHANDLER_REGISTER(shutdown_pre_sync,
++		    vt_shutdown_splash, vw, SHUTDOWN_PRI_DEFAULT + 1);
+ #endif
+-			}
+-		}
+ 	}
+ 	VT_LOCK(vd);
+-	if (vd->vd_curwindow == NULL)
+-		vd->vd_curwindow = vd->vd_windows[VT_CONSWINDOW];
+ 
+ 	register_handlers = 0;
+ 	if (!(vd->vd_flags & VDF_ASYNC)) {
+@@ -3092,22 +2995,17 @@ vt_upgrade(struct vt_device *vd)
+ static void
+ vt_resize(struct vt_device *vd)
+ {
+-	struct vt_window *vw;
+-	int i;
++	struct vt_window *vw = vd->vd_curwindow;
+ 
+-	for (i = 0; i < VT_NWINDOWS; i++) {
+-		vw = vd->vd_windows[i];
+-		VT_LOCK(vd);
+-		/* Assign default font to window, if not textmode. */
+-		if (!(vd->vd_flags & VDF_TEXTMODE) && vw->vw_font == NULL)
+-			vw->vw_font = vtfont_ref(vt_font_assigned);
+-		VT_UNLOCK(vd);
++	VT_LOCK(vd);
++	/* Assign default font to the window, if not textmode. */
++	if (!(vd->vd_flags & VDF_TEXTMODE) && vw->vw_font == NULL)
++		vw->vw_font = vtfont_ref(vt_font_assigned);
++	VT_UNLOCK(vd);
+ 
+-		/* Resize terminal windows */
+-		while (vt_change_font(vw, vw->vw_font) == EBUSY) {
+-			DPRINTF(100, "%s: vt_change_font() is busy, "
+-			    "window %d\n", __func__, i);
+-		}
++	/* Resize the terminal. */
++	while (vt_change_font(vw, vw->vw_font) == EBUSY) {
++		DPRINTF(100, "%s: vt_change_font() is busy\n", __func__);
+ 	}
+ }
+ 
+diff --git a/sys/dev/vt/vt_cpulogos.c b/sys/dev/vt/vt_cpulogos.c
+index f57fadb8..de54a8ba 100644
+--- a/sys/dev/vt/vt_cpulogos.c
++++ b/sys/dev/vt/vt_cpulogos.c
+@@ -154,7 +154,6 @@ vt_fini_logos(void *dummy __unused, int pending __unused)
+ 	struct vt_font *vf;
+ 	struct winsize wsz;
+ 	term_pos_t size;
+-	unsigned int i;
+ 
+ 	if (!vt_draw_logo_cpus)
+ 		return;
+@@ -172,34 +171,28 @@ vt_fini_logos(void *dummy __unused, int pending __unused)
+ 	vt_draw_logo_cpus = 0;
+ 	VT_UNLOCK(vd);
+ 
+-	for (i = 0; i < VT_NWINDOWS; i++) {
+-		vw = vd->vd_windows[i];
+-		if (vw == NULL)
+-			continue;
+-		tm = vw->vw_terminal;
+-		vf = vw->vw_font;
+-		if (vf == NULL)
+-			continue;
+-
+-		vt_termsize(vd, vf, &size);
+-		vt_winsize(vd, vf, &wsz);
+-
+-		/* Resize screen buffer and terminal. */
+-		terminal_mute(tm, 1);
+-		vtbuf_grow(&vw->vw_buf, &size, vw->vw_buf.vb_history_size);
+-		terminal_set_winsize_blank(tm, &wsz, 0, NULL);
+-		terminal_set_cursor(tm, &vw->vw_buf.vb_cursor);
+-		terminal_mute(tm, 0);
+-
+-		VT_LOCK(vd);
+-		vt_compute_drawable_area(vw);
+-
+-		if (vd->vd_curwindow == vw) {
+-			vd->vd_flags |= VDF_INVALID;
+-			vt_resume_flush_timer(vw, 0);
+-		}
+-		VT_UNLOCK(vd);
+-	}
++	/* NextBSD (#1076): the console window is the only window. */
++	vw = vd->vd_curwindow;
++	tm = vw->vw_terminal;
++	vf = vw->vw_font;
++	if (vf == NULL)
++		return;
++
++	vt_termsize(vd, vf, &size);
++	vt_winsize(vd, vf, &wsz);
++
++	/* Resize screen buffer and terminal. */
++	terminal_mute(tm, 1);
++	vtbuf_grow(&vw->vw_buf, &size, vw->vw_buf.vb_history_size);
++	terminal_set_winsize_blank(tm, &wsz, 0, NULL);
++	terminal_set_cursor(tm, &vw->vw_buf.vb_cursor);
++	terminal_mute(tm, 0);
++
++	VT_LOCK(vd);
++	vt_compute_drawable_area(vw);
++	vd->vd_flags |= VDF_INVALID;
++	vt_resume_flush_timer(vw, 0);
++	VT_UNLOCK(vd);
+ }
+ 
+ static void
