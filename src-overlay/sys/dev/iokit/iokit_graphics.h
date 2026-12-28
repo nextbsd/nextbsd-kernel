@@ -7,8 +7,10 @@
  *
  * In-kernel framebuffer drivers register an IOFramebuffer through the ops
  * table below, IOFramebuffer's driver methods in C: the boot framebuffer
- * (PE_Video) is the first. drm.ko announces its devices by eventhandler
- * instead (it links nothing from the kernel) and has no ops yet.
+ * (PE_Video) is the first. drm.ko links nothing from the kernel: it
+ * registers one IOFramebuffer per active CRTC through the by-name
+ * iofb_bridge_* eventhandlers (iokit_graphics.c), with a copy of this ops
+ * layout (graphics#131). The layout is that contract: append only.
  */
 
 #ifndef _DEV_IOKIT_IOKIT_GRAPHICS_H_

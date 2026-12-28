@@ -10,9 +10,12 @@
 #                  kIOMessageServiceIsSuspended outstanding at a time, flaps
 #                  collapsed into one follow-up, acknowledgements only from
 #                  a client it went to and only for the outstanding
-#                  reference, a dead client not waited for) and an ops
+#                  reference, a dead client not waited for), an ops
 #                  driver's registration, properties, set mode, power and
-#                  retirement, against a test framebuffer in the kernel.
+#                  retirement, and drm.ko's bridge path (register, connect
+#                  change, IODisplayEDID from get_edid, retire, all through
+#                  the by-name iofb_bridge_* eventhandlers), against test
+#                  framebuffers in the kernel.
 #   IOFB-BOOT      the boot framebuffer: with a console framebuffer
 #                  (hw.iokit.console.width > 0; q35's std VGA under OVMF),
 #                  `ioreg -c IOFramebuffer -l` lists IOBootFramebuffer with
