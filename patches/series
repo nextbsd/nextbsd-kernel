@@ -131,3 +131,4 @@
 0148-NextBSD-uart-a-bad-received-byte-no-longer-spoils-the-rest-of-its-batch.patch
 0149-NextBSD-rp1_uart-the-Pi-5-s-GPIO14-15-UART-works-and-can-be-a-console.patch
 0152-NextBSD-virtio_gpu-keeps-the-boot-mode-on-a-graphics-boot.patch
+0153-NextBSD-vt-4-follows-the-display-server-s-DRM-master-not-a-VT-mode.patch
