@@ -84,11 +84,9 @@
 0092-NextBSD-an-RTC-wake-alarm-for-the-IOPMrootDomain.patch
 0093-NextBSD-evdev-reports-user-input-to-a-hook.patch
 0094-NextBSD-cninit-decides-graphics-or-text-boot-for-the.patch
-0095-NextBSD-vt-4-yields-the-screen-to-the-boot-splash.patch
 0096-NextBSD-drop-to-text-for-boot-prompts-and-fatal-trap.patch
 0097-NextBSD-drop-uprintf-output-to-the-console-tty-while.patch
 0099-NextBSD-virtio_gpu-starts-as-the-boot-splash-and-flu.patch
-0100-NextBSD-the-boot-splash-ends-at-getty-s-TIOCSCTTY-or.patch
 0101-NextBSD-bcm2835_fbd-hands-the-Pi-s-firmware-framebuf.patch
 0102-NextBSD-linsysfs-sysfs-entries-for-platform-DRM-devi.patch
 0103-NextBSD-Linuxulator-DRM-wait-timeouts-return-Linux-E.patch
@@ -109,7 +107,6 @@
 0120-procdesc-kick-autoreap-for-orphan-mid-exit.patch
 0121-exit1-autoreap-children-of-sigchld-ignoring-parents.patch
 0122-NextBSD-virtio-pci-uses-a-transitional-device-through-its-modern-interface.patch
-0123-NextBSD-the-screen-a-display-server-gives-back-is-black.patch
 0124-NextBSD-Linuxulator-POSIX-ACL-attributes-are-not-sup.patch
 0125-NextBSD-MMCCAM-switch-SD-cards-to-1.8-V-and-UHS-I-mo.patch
 0126-NextBSD-bcm2712_sdhci-UHS-I-on-the-Pi-5-SD-slot.patch
@@ -130,6 +127,5 @@
 0148-NextBSD-uart-a-bad-received-byte-no-longer-spoils-the-rest-of-its-batch.patch
 0149-NextBSD-rp1_uart-the-Pi-5-s-GPIO14-15-UART-works-and-can-be-a-console.patch
 0152-NextBSD-virtio_gpu-keeps-the-boot-mode-on-a-graphics-boot.patch
-0153-NextBSD-vt-4-follows-the-display-server-s-DRM-master-not-a-VT-mode.patch
-0154-NextBSD-vt-4-is-one-console-with-no-VT-mode-or-switching-ioctls.patch
 0155-NextBSD-framebuffer-drivers-report-their-framebuffers-to-the-platform-expert.patch
+0156-NextBSD-vt-4-is-the-platform-expert-s-one-text-console.patch
