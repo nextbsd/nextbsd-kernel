@@ -74,6 +74,23 @@ PE_serial_console_requested(void)
 	return (0);
 }
 
+/*
+ * NextBSD (nextbsd/nextbsd#1136): the graphical boot is opt-in. The loader
+ * reads boot_splash="YES" from loader.conf.d (the desktop packages ship it)
+ * and hands over a boot video record saying graphics or text. A boot with
+ * no loader, the Raspberry Pi 5 medium's, has no record: there the kenv
+ * boot_splash (from cmdline.txt, which the image build writes only for a
+ * desktop) decides the same thing. Unset, the boot is text.
+ */
+static int
+pe_boot_splash_requested(void)
+{
+	char buf[8];
+
+	return (getenv_string("boot_splash", buf, sizeof(buf)) &&
+	    strcasecmp(buf, "YES") == 0);
+}
+
 static void
 pe_read_style(void)
 {
@@ -285,6 +302,8 @@ pe_video_from_fb(PE_Video *v, const struct fb_info *fb)
  * framebuffer only turns up when bcm2835_fbd(4) attaches; it calls this
  * just before handing the framebuffer to vt(4). If cninit's own half of
  * the decision was graphics (no -v, -s, -a, no serial console requested)
+ * and the boot asked for the splash (the kenv boot_splash="YES", from
+ * cmdline.txt on a desktop medium; nextbsd/nextbsd#1136)
  * and nothing else has claimed the console yet, build PE_state.video from
  * the firmware framebuffer and enter kPEGraphicsMode, as xnu's ARM
  * PE_init_platform() does from the device tree's video record. The driver
@@ -318,6 +337,13 @@ PE_late_console_fb(struct fb_info *fb)
 		return;
 	if ((boothowto & (RB_SINGLE | RB_VERBOSE | RB_ASKNAME | RB_SERIAL |
 	    RB_MULTIPLE)) != 0 || PE_serial_console_requested())
+		return;
+	/*
+	 * No loader decided (no record): the splash only when the boot asked
+	 * for it (nextbsd/nextbsd#1136). A virtio-gpu VM's record already
+	 * says graphics, which the loader chose from loader.conf.
+	 */
+	if (bv == NULL && !pe_boot_splash_requested())
 		return;
 	if (fb->fb_pbase == 0 || fb->fb_width <= 0 || fb->fb_height <= 0 ||
 	    fb->fb_stride <= 0 || fb->fb_bpp == 0)
