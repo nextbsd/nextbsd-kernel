@@ -31,11 +31,11 @@ video console, and then drop vt_window.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- sys/dev/vt/vt_core.c | 157 +++++++++++++++++++++++++++++++++----------
- 1 file changed, 121 insertions(+), 36 deletions(-)
+ sys/dev/vt/vt_core.c | 158 +++++++++++++++++++++++++++++++++----------
+ 1 file changed, 122 insertions(+), 36 deletions(-)
 
 diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
-index 7672b888..fa4af046 100644
+index 7672b888..41476f08 100644
 --- a/sys/dev/vt/vt_core.c
 +++ b/sys/dev/vt/vt_core.c
 @@ -59,6 +59,7 @@
@@ -46,7 +46,7 @@ index 7672b888..fa4af046 100644
  
  #if defined(__i386__) || defined(__amd64__)
  #include <machine/psl.h>
-@@ -1004,37 +1005,135 @@ vtterm_beep(struct terminal *tm, u_int param)
+@@ -1004,37 +1005,136 @@ vtterm_beep(struct terminal *tm, u_int param)
  	sysbeep(freq, period);
  }
  
@@ -145,7 +145,8 @@ index 7672b888..fa4af046 100644
 +			for (j = 0; j < 1000; j++)
 +				vt_flush(vd);
 +		}
-+	}
++	} else
++		vt_resume_flush_timer(vw, 0);
 +}
 +
 +static const struct gc_ops vt_gc_ops = {
@@ -193,7 +194,7 @@ index 7672b888..fa4af046 100644
  }
  
  static void
-@@ -1053,8 +1152,7 @@ vtterm_param(struct terminal *tm, int cmd, unsigned int arg)
+@@ -1053,8 +1153,7 @@ vtterm_param(struct terminal *tm, int cmd, unsigned int arg)
  		arg = (arg == 1) ? 0 : 1;
  		/* FALLTHROUGH */
  	case TP_SHOWCURSOR:
@@ -203,7 +204,7 @@ index 7672b888..fa4af046 100644
  		break;
  	case TP_MOUSE:
  		vw->vw_mouse_level = arg;
-@@ -1478,26 +1576,17 @@ vt_flush(struct vt_device *vd)
+@@ -1478,26 +1577,17 @@ vt_flush(struct vt_device *vd)
  }
  
  static void
@@ -234,7 +235,7 @@ index 7672b888..fa4af046 100644
  }
  
  static void
-@@ -1516,16 +1605,9 @@ vtterm_done(struct terminal *tm)
+@@ -1516,16 +1606,9 @@ vtterm_done(struct terminal *tm)
  				vd->vd_driver->vd_postswitch(vd);
  		}
  		vd->vd_flags &= ~VDF_SPLASH;
@@ -254,7 +255,7 @@ index 7672b888..fa4af046 100644
  }
  
  #ifdef DEV_SPLASH
-@@ -1730,6 +1812,9 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
+@@ -1730,6 +1813,9 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
  		/* Initialization already done. */
  		return;
  
