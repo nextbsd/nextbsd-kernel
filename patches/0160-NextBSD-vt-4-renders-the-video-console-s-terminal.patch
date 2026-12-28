@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Sun, 27 Dec 2026 22:05:21 -0600
+Subject: [PATCH] NextBSD: vt(4) renders the video console's terminal
+
+nextbsd/nextbsd#1076, stage 2, renderer step (b). On xnu the video
+console is the console: its terminal emulator writes through gc_ops into
+gc_buffer. The console terminal (the struct terminal behind /dev/console,
+its teken emulator and its console device) now belongs to the NextBSD
+video console (vc_consterm, src-overlay dev/iokit/video_console.c).
+
+vt(4) no longer declares a console terminal of its own (vt_consterm and
+its TERMINAL_DECLARE_EARLY are gone). It declares itself as the video
+console's renderer with VC_RENDERER(vt_renderer):
+- vt_gc_ops handles text changes;
+- vt_termclass handles the keyboard, kdb grab, the tty's ioctls and
+  mmap, the bell, terminal parameters and the console probe;
+- the console window is the softc.
+
+A linker set, like vt_drv_set, lets the console find it at cninit,
+before any SYSINIT. When the video console probes its terminal it sets
+the terminal's softc to the console window, and vtterm_cnprobe() points
+the window's vw_terminal at it, so every vt(4) path that feeds input or
+sets the window size reaches the same terminal as before.
+
+The draw at the end of an output batch moves to the video console
+(vcterm_done() calls gc_update(): at once under kdb and in a panic, else
+from the flush task). vtterm_done() keeps only the kdb/panic preparation.
+
+No behaviour change. The tty keeps its name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/dev/vt/vt_core.c | 33 +++++++++++++++++++++++----------
+ 1 file changed, 23 insertions(+), 10 deletions(-)
+
+diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
+index 41476f08..6c234266 100644
+--- a/sys/dev/vt/vt_core.c
++++ b/sys/dev/vt/vt_core.c
+@@ -200,7 +200,6 @@ SET_DECLARE(vt_drv_set, struct vt_driver);
+ #define	_VTDEFH	MAX(100, PIXEL_HEIGHT(VT_FB_MAX_HEIGHT))
+ #define	_VTDEFW	MAX(200, PIXEL_WIDTH(VT_FB_MAX_WIDTH))
+ 
+-static struct terminal	vt_consterm;
+ static struct vt_window	vt_conswindow;
+ static term_char_t vt_consdrawn[PIXEL_HEIGHT(VT_FB_MAX_HEIGHT) * PIXEL_WIDTH(VT_FB_MAX_WIDTH)];
+ static term_color_t vt_consdrawnfg[PIXEL_HEIGHT(VT_FB_MAX_HEIGHT) * PIXEL_WIDTH(VT_FB_MAX_WIDTH)];
+@@ -253,15 +252,18 @@ static struct vt_window	vt_conswindow = {
+ 		},
+ 	},
+ 	.vw_device = &vt_consdev,
+-	.vw_terminal = &vt_consterm,
+ 	.vw_kbdmode = K_XLATE,
+ 	.vw_grabbed = 0,
+ 	.vw_bell_pitch = VT_BELLPITCH,
+ 	.vw_bell_duration = VT_BELLDURATION,
+ };
+ 
+-/* Add to set of consoles. */
+-TERMINAL_DECLARE_EARLY(vt_consterm, vt_termclass, &vt_conswindow);
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1076): the console terminal is the video
++ * console's (vc_consterm, video_console.c), not vt(4)'s. vt(4) is its
++ * renderer (vt_renderer, below): the console window's vw_terminal is set
++ * when the video console probes it.
++ */
+ 
+ /*
+  * Right after kmem is done to allow early drivers to use locking and allocate
+@@ -1106,6 +1108,18 @@ static const struct gc_ops vt_gc_ops = {
+ 	.gc_update		= vt_gc_update,
+ };
+ 
++/*
++ * vt(4) renders the video console's terminal: text through vt_gc_ops, and
++ * the keyboard, kdb grab, ioctls, mmap, bell and probe through
++ * vt_termclass, with the console window as the softc.
++ */
++static const struct vc_renderer vt_renderer = {
++	.vr_gc		= &vt_gc_ops,
++	.vr_term	= &vt_termclass,
++	.vr_softc	= &vt_conswindow,
++};
++VC_RENDERER(vt_renderer);
++
+ static void
+ vtterm_cursor(struct terminal *tm __unused, const term_pos_t *p)
+ {
+@@ -1606,9 +1620,8 @@ vtterm_done(struct terminal *tm)
+ 				vd->vd_driver->vd_postswitch(vd);
+ 		}
+ 		vd->vd_flags &= ~VDF_SPLASH;
+-		gc_update(true);
+-	} else
+-		gc_update(false);
++	}
++	/* The video console draws the batch (vcterm_done(), gc_update()). */
+ }
+ 
+ #ifdef DEV_SPLASH
+@@ -1806,6 +1819,9 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
+ 	struct winsize wsz;
+ 	const term_attr_t *a;
+ 
++	/* NextBSD (#1076): the video console's terminal is this window's. */
++	vw->vw_terminal = tm;
++
+ 	if (!vty_enabled(VTY_VT))
+ 		return;
+ 
+@@ -1813,9 +1829,6 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
+ 		/* Initialization already done. */
+ 		return;
+ 
+-	/* NextBSD (#1076): vt(4) renders the console's text (gc_ops). */
+-	gc_set_ops(&vt_gc_ops, vw);
+-
+ 	SET_FOREACH(vtdlist, vt_drv_set) {
+ 		vtd = *vtdlist;
+ 		if (vtd->vd_probe == NULL)
