@@ -1,0 +1,511 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Sun, 27 Dec 2026 21:44:52 -0600
+Subject: [PATCH] NextBSD: vt(4) has no window switching
+
+nextbsd/nextbsd#1076, stage 2. xnu has one console and nothing to switch
+it to. Since patch 0156 the VT mode and switching ioctls return ENOTTY and
+vt(4) creates one window, so the switching machinery behind them can no
+longer do anything useful. This patch removes it:
+
+- VT_PROCESS signalling (signal_vt_rel(), signal_vt_acq(),
+  vt_proc_alive(), the release/acquire dead-process timer and its
+  kern.vt.deadtimer sysctl). VT_SETMODE, the only way into VT_PROCESS
+  mode, is gone.
+- vt_proc_window_switch(), vt_late_window_switch(),
+  vt_window_preswitch()/_postswitch() and vt_window_switch().
+- The window keys: Alt+Fn (F_SCR..L_SCR), next and prev do nothing.
+- vt_suspend()/vt_resume() no longer switch to window 0 before a suspend,
+  and kern.vt.suspendswitch is gone. A display server owns the screen
+  through its DRM master and restores it itself. The two functions stay
+  as no-ops for backends that call them (vt_fb, drm-kmod's vt_drmfb).
+- The shutdown_pre_sync window switch, which with one window was already
+  a no-op outside a panic.
+
+One part of a switch is still needed: the backend's chance to put the
+console back on screen for the debugger or a panic, even while a display
+server had the framebuffer. vt_console_postswitch() keeps exactly that.
+It calls vd_postswitch under kdb or a panic, from cngrab/cnungrab as
+before, with vd_grabwindow set or cleared as drm-kmod's vt_drmfb expects
+for fb_debug_enter()/fb_debug_leave(). struct vt_device and struct
+vt_window keep their layout for the kexts built against them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/dev/vt/vt_core.c | 362 +++++--------------------------------------
+ 1 file changed, 39 insertions(+), 323 deletions(-)
+
+diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
+index db4738c0..ba6ca6ef 100644
+--- a/sys/dev/vt/vt_core.c
++++ b/sys/dev/vt/vt_core.c
+@@ -132,8 +132,6 @@ static SYSCTL_NODE(_kern, OID_AUTO, vt, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+ static VT_SYSCTL_INT(enable_altgr, 1, "Enable AltGr key (Do not assume R.Alt as Alt)");
+ static VT_SYSCTL_INT(enable_bell, 0, "Enable bell");
+ static VT_SYSCTL_INT(debug, 0, "vt(4) debug level");
+-static VT_SYSCTL_INT(deadtimer, 15, "Time to wait busy process in VT_PROCESS mode");
+-static VT_SYSCTL_INT(suspendswitch, 1, "Switch to VT0 before suspend");
+ 
+ /* Slow down and dont rely on timers and interrupts */
+ static VT_SYSCTL_INT(slow_down, 0, "Non-zero make console slower and synchronous.");
+@@ -186,11 +184,7 @@ static struct vt_font *vt_font_assigned = &vt_font_default;
+ extern struct vt_mouse_cursor vt_default_mouse_pointer;
+ #endif
+ 
+-static int signal_vt_rel(struct vt_window *);
+-static int signal_vt_acq(struct vt_window *);
+-static int vt_window_switch(struct vt_window *);
+-static int vt_late_window_switch(struct vt_window *);
+-static int vt_proc_alive(struct vt_window *);
++static void vt_console_postswitch(struct vt_device *);
+ static void vt_resize(struct vt_device *);
+ static void vt_update_static(void *);
+ #ifndef SC_NO_CUTPASTE
+@@ -278,7 +272,7 @@ SYSINIT(vt_early_cons, SI_SUB_INT_CONFIG_HOOKS, SI_ORDER_ANY, vt_upgrade,
+     &vt_consdev);
+ 
+ static bool inside_vt_flush = false;
+-static bool inside_vt_window_switch = false;
++static bool inside_vt_console_postswitch = false;
+ 
+ /* Initialize locks/mem depended members. */
+ static void
+@@ -342,13 +336,6 @@ vt_suspend_flush_timer(struct vt_device *vd)
+ 	callout_stop(&vd->vd_timer);
+ }
+ 
+-static void
+-vt_switch_timer(void *arg, int pending)
+-{
+-
+-	(void)vt_late_window_switch((struct vt_window *)arg);
+-}
+-
+ static int
+ vt_save_kbd_mode(struct vt_window *vw, keyboard_t *kbd)
+ {
+@@ -440,208 +427,30 @@ vt_update_kbd_leds(struct vt_window *vw, keyboard_t *kbd)
+ 	return (ret);
+ }
+ 
+-static int
+-vt_window_preswitch(struct vt_window *vw, struct vt_window *curvw)
+-{
+-
+-	DPRINTF(40, "%s\n", __func__);
+-	curvw->vw_switch_to = vw;
+-	/* Set timer to allow switch in case when process hang. */
+-	taskqueue_enqueue_timeout(taskqueue_thread, &vw->vw_timeout_task_dead, hz * vt_deadtimer);
+-	/* Notify process about vt switch attempt. */
+-	DPRINTF(30, "%s: Notify process.\n", __func__);
+-	signal_vt_rel(curvw);
+-
+-	return (0);
+-}
+-
+-static int
+-vt_window_postswitch(struct vt_window *vw)
+-{
+-
+-	signal_vt_acq(vw);
+-	return (0);
+-}
+-
+-/* vt_late_window_switch will do VT switching for regular case. */
+-static int
+-vt_late_window_switch(struct vt_window *vw)
+-{
+-	struct vt_window *curvw;
+-	int ret;
+-
+-	taskqueue_cancel_timeout(taskqueue_thread, &vw->vw_timeout_task_dead, NULL);
+-
+-	ret = vt_window_switch(vw);
+-	if (ret != 0) {
+-		/*
+-		 * If the switch hasn't happened, then return the VT
+-		 * to the current owner, if any.
+-		 */
+-		curvw = vw->vw_device->vd_curwindow;
+-		if (curvw->vw_smode.mode == VT_PROCESS)
+-			(void)vt_window_postswitch(curvw);
+-		return (ret);
+-	}
+-
+-	/* Notify owner process about terminal availability. */
+-	if (vw->vw_smode.mode == VT_PROCESS) {
+-		ret = vt_window_postswitch(vw);
+-	}
+-	return (ret);
+-}
+-
+-/* Switch window. */
+-static int
+-vt_proc_window_switch(struct vt_window *vw)
+-{
+-	struct vt_window *curvw;
+-	struct vt_device *vd;
+-	int ret;
+-
+-	/* Prevent switching to NULL */
+-	if (vw == NULL) {
+-		DPRINTF(30, "%s: Cannot switch: vw is NULL.", __func__);
+-		return (EINVAL);
+-	}
+-	vd = vw->vw_device;
+-	curvw = vd->vd_curwindow;
+-
+-	/* Check if virtual terminal is locked */
+-	if (curvw->vw_flags & VWF_VTYLOCK)
+-		return (EBUSY);
+-
+-	/* Check if switch already in progress */
+-	if (curvw->vw_flags & VWF_SWWAIT_REL) {
+-		/* Check if switching to same window */
+-		if (curvw->vw_switch_to == vw) {
+-			DPRINTF(30, "%s: Switch in progress to same vw.", __func__);
+-			return (0);	/* success */
+-		}
+-		DPRINTF(30, "%s: Switch in progress to different vw.", __func__);
+-		return (EBUSY);
+-	}
+-
+-	/* Avoid switching to already selected window */
+-	if (vw == curvw) {
+-		DPRINTF(30, "%s: Cannot switch: vw == curvw.", __func__);
+-		return (0);	/* success */
+-	}
+-
+-	/*
+-	 * Early check for an attempt to switch to a non-functional VT.
+-	 * The same check is done in vt_window_switch(), but it's better
+-	 * to fail as early as possible to avoid needless pre-switch
+-	 * actions.
+-	 */
+-	VT_LOCK(vd);
+-	if ((vw->vw_flags & (VWF_OPENED|VWF_CONSOLE)) == 0) {
+-		VT_UNLOCK(vd);
+-		return (EINVAL);
+-	}
+-	VT_UNLOCK(vd);
+-
+-	/* Ask current process permission to switch away. */
+-	if (curvw->vw_smode.mode == VT_PROCESS) {
+-		DPRINTF(30, "%s: VT_PROCESS ", __func__);
+-		if (vt_proc_alive(curvw) == FALSE) {
+-			DPRINTF(30, "Dead. Cleaning.");
+-			/* Dead */
+-		} else {
+-			DPRINTF(30, "%s: Signaling process.\n", __func__);
+-			/* Alive, try to ask him. */
+-			ret = vt_window_preswitch(vw, curvw);
+-			/* Wait for process answer or timeout. */
+-			return (ret);
+-		}
+-		DPRINTF(30, "\n");
+-	}
+-
+-	ret = vt_late_window_switch(vw);
+-	return (ret);
+-}
+-
+-/* Switch window ignoring process locking. */
+-static int
+-vt_window_switch(struct vt_window *vw)
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1076): one console and no virtual
++ * terminals, as on xnu, so there is no window to switch to and no process
++ * to ask (VT_PROCESS is gone with VT_SETMODE). What is left of a window
++ * switch is the backend's chance to put the console back on screen for the
++ * debugger or a panic, even while a display server had the framebuffer:
++ * vd_postswitch (drm-kmod's vt_drmfb restores the fbdev mode, and tells a
++ * grab from an ungrab by vd_grabwindow). Lock-free under kdb or a panic.
++ */
++static void
++vt_console_postswitch(struct vt_device *vd)
+ {
+-	struct vt_device *vd = vw->vw_device;
+-	struct vt_window *curvw = vd->vd_curwindow;
+-	keyboard_t *kbd;
+ 
+-	if (inside_vt_window_switch && KERNEL_PANICKED())
+-		return (0);
+-
+-	inside_vt_window_switch = true;
+-
+-	if (kdb_active) {
+-		/*
+-		 * When grabbing the console for the debugger, avoid
+-		 * locks as that can result in deadlock.  While this
+-		 * could use try locks, that wouldn't really make a
+-		 * difference as there are sufficient barriers in
+-		 * debugger entry/exit to be equivalent to
+-		 * successfully try-locking here.
+-		 */
+-		if (!(vw->vw_flags & (VWF_OPENED|VWF_CONSOLE))) {
+-			inside_vt_window_switch = false;
+-			return (EINVAL);
+-		}
+-
+-		vd->vd_curwindow = vw;
++	if (inside_vt_console_postswitch && KERNEL_PANICKED())
++		return;
++	if (!kdb_active && !KERNEL_PANICKED())
++		return;
++	inside_vt_console_postswitch = true;
++	/* The debugger redraws the whole console. */
++	if (kdb_active)
+ 		vd->vd_flags |= VDF_INVALID;
+-		if (vd->vd_driver != NULL && vd->vd_driver->vd_postswitch)
+-			vd->vd_driver->vd_postswitch(vd);
+-		inside_vt_window_switch = false;
+-		return (0);
+-	}
+-
+-	VT_LOCK(vd);
+-	if (curvw == vw) {
+-		/*
+-		 * Nothing to do, except ensure the driver has the opportunity to
+-		 * switch to console mode when panicking, making sure the panic
+-		 * is readable (even when a GUI was using ttyv0).
+-		 */
+-		if ((kdb_active || KERNEL_PANICKED()) &&
+-		    vd->vd_driver != NULL && vd->vd_driver->vd_postswitch)
+-			vd->vd_driver->vd_postswitch(vd);
+-		inside_vt_window_switch = false;
+-		VT_UNLOCK(vd);
+-		return (0);
+-	}
+-	if (!(vw->vw_flags & (VWF_OPENED|VWF_CONSOLE))) {
+-		inside_vt_window_switch = false;
+-		VT_UNLOCK(vd);
+-		return (EINVAL);
+-	}
+-
+-	vt_suspend_flush_timer(vd);
+-
+-	vd->vd_curwindow = vw;
+-	vd->vd_flags |= VDF_INVALID;
+-	cv_broadcast(&vd->vd_winswitch);
+-	VT_UNLOCK(vd);
+-
+ 	if (vd->vd_driver != NULL && vd->vd_driver->vd_postswitch)
+ 		vd->vd_driver->vd_postswitch(vd);
+-
+-	vt_resume_flush_timer(vw, 0);
+-
+-	/* Restore per-window keyboard mode. */
+-	mtx_lock(&Giant);
+-	if ((kbd = vd->vd_keyboard) != NULL) {
+-		if (curvw->vw_kbdmode == K_XLATE)
+-			vt_save_kbd_state(curvw, kbd);
+-
+-		vt_update_kbd_mode(vw, kbd);
+-		vt_update_kbd_state(vw, kbd);
+-	}
+-	mtx_unlock(&Giant);
+-	DPRINTF(10, "%s(ttyv%d) done\n", __func__, vw->vw_number);
+-
+-	inside_vt_window_switch = false;
+-	return (0);
++	inside_vt_console_postswitch = false;
+ }
+ 
+ void
+@@ -830,11 +639,9 @@ vt_scrollmode_kbdevent(struct vt_window *vw, int c, int console)
+ 	c &= ~SPCLKEY;
+ 
+ 	if (console == 0) {
+-		if (c >= F_SCR && c <= MIN(L_SCR, F_SCR + VT_MAXWINDOWS - 1)) {
+-			vw = vd->vd_windows[c - F_SCR];
+-			vt_proc_window_switch(vw);
++		/* NextBSD (#1076): one console, no window-switch keys. */
++		if (c >= F_SCR && c <= L_SCR)
+ 			return;
+-		}
+ 		VT_LOCK(vd);
+ 	}
+ 
+@@ -916,25 +723,15 @@ vt_processkey(keyboard_t *kbd, struct vt_device *vd, int c)
+ 	if (c & SPCLKEY) {
+ 		c &= ~SPCLKEY;
+ 
+-		if (c >= F_SCR && c <= MIN(L_SCR, F_SCR + VT_MAXWINDOWS - 1)) {
+-			vw = vd->vd_windows[c - F_SCR];
+-			vt_proc_window_switch(vw);
++		/*
++		 * NextBSD (E93, nextbsd/nextbsd#1076): one console and no
++		 * virtual terminals, so the window keys (Alt+Fn, next, prev)
++		 * do nothing.
++		 */
++		if ((c >= F_SCR && c <= L_SCR) || c == NEXT || c == PREV)
+ 			return (0);
+-		}
+ 
+ 		switch (c) {
+-		case NEXT:
+-			/* Switch to next VT. */
+-			c = (vw->vw_number + 1) % VT_MAXWINDOWS;
+-			vw = vd->vd_windows[c];
+-			vt_proc_window_switch(vw);
+-			return (0);
+-		case PREV:
+-			/* Switch to previous VT. */
+-			c = (vw->vw_number + VT_MAXWINDOWS - 1) % VT_MAXWINDOWS;
+-			vw = vd->vd_windows[c];
+-			vt_proc_window_switch(vw);
+-			return (0);
+ 		case SLK: {
+ 			vt_save_kbd_state(vw, kbd);
+ 			VT_LOCK(vd);
+@@ -2147,7 +1944,7 @@ vtterm_cngrab(struct terminal *tm)
+ 		vd->vd_grabwindow = vd->vd_curwindow;
+ 
+ 	if (!cold)
+-		vt_window_switch(vw);
++		vt_console_postswitch(vd);
+ 
+ 	vtterm_cngrab_noswitch(vd, vw);
+ }
+@@ -2176,8 +1973,8 @@ vtterm_cnungrab(struct terminal *tm)
+ 	grabwindow = vd->vd_grabwindow;
+ 	vd->vd_grabwindow = NULL;
+ 
+-	if (!cold)
+-		vt_window_switch(grabwindow);
++	if (!cold && grabwindow != NULL)
++		vt_console_postswitch(vd);
+ }
+ 
+ static void
+@@ -2270,67 +2067,6 @@ vt_change_font(struct vt_window *vw, struct vt_font *vf)
+ 	return (0);
+ }
+ 
+-static int
+-vt_proc_alive(struct vt_window *vw)
+-{
+-	struct proc *p;
+-
+-	if (vw->vw_smode.mode != VT_PROCESS)
+-		return (FALSE);
+-
+-	if (vw->vw_proc) {
+-		if ((p = pfind(vw->vw_pid)) != NULL)
+-			PROC_UNLOCK(p);
+-		if (vw->vw_proc == p)
+-			return (TRUE);
+-		vw->vw_proc = NULL;
+-		vw->vw_smode.mode = VT_AUTO;
+-		DPRINTF(1, "vt controlling process %d died\n", vw->vw_pid);
+-		vw->vw_pid = 0;
+-	}
+-	return (FALSE);
+-}
+-
+-static int
+-signal_vt_rel(struct vt_window *vw)
+-{
+-
+-	if (vw->vw_smode.mode != VT_PROCESS)
+-		return (FALSE);
+-	if (vw->vw_proc == NULL || vt_proc_alive(vw) == FALSE) {
+-		vw->vw_proc = NULL;
+-		vw->vw_pid = 0;
+-		return (TRUE);
+-	}
+-	vw->vw_flags |= VWF_SWWAIT_REL;
+-	PROC_LOCK(vw->vw_proc);
+-	kern_psignal(vw->vw_proc, vw->vw_smode.relsig);
+-	PROC_UNLOCK(vw->vw_proc);
+-	DPRINTF(1, "sending relsig to %d\n", vw->vw_pid);
+-	return (TRUE);
+-}
+-
+-static int
+-signal_vt_acq(struct vt_window *vw)
+-{
+-
+-	if (vw->vw_smode.mode != VT_PROCESS)
+-		return (FALSE);
+-	if (vw == vw->vw_device->vd_windows[VT_CONSWINDOW])
+-		cnavailable(vw->vw_terminal->consdev, FALSE);
+-	if (vw->vw_proc == NULL || vt_proc_alive(vw) == FALSE) {
+-		vw->vw_proc = NULL;
+-		vw->vw_pid = 0;
+-		return (TRUE);
+-	}
+-	vw->vw_flags |= VWF_SWWAIT_ACQ;
+-	PROC_LOCK(vw->vw_proc);
+-	kern_psignal(vw->vw_proc, vw->vw_smode.acqsig);
+-	PROC_UNLOCK(vw->vw_proc);
+-	DPRINTF(1, "sending acqsig to %d\n", vw->vw_pid);
+-	return (TRUE);
+-}
+-
+ #ifndef SC_NO_CUTPASTE
+ static void
+ vt_mouse_terminput_button(struct vt_device *vd, int button)
+@@ -3184,7 +2920,6 @@ vt_allocate_window(struct vt_device *vd, unsigned int window)
+ 
+ 	terminal_set_winsize(tm, &wsz);
+ 	vd->vd_windows[window] = vw;
+-	TIMEOUT_TASK_INIT(taskqueue_thread, &vw->vw_timeout_task_dead, 0, &vt_switch_timer, vw);
+ 
+ 	return (vw);
+ }
+@@ -3208,13 +2943,10 @@ vt_upgrade(struct vt_device *vd)
+ 			vw = vt_allocate_window(vd, i);
+ 		}
+ 		if (!(vw->vw_flags & VWF_READY)) {
+-			TIMEOUT_TASK_INIT(taskqueue_thread, &vw->vw_timeout_task_dead, 0, &vt_switch_timer, vw);
+ 			terminal_maketty(vw->vw_terminal, "v%r", VT_UNIT(vw));
+ 			vw->vw_flags |= VWF_READY;
+ 			if (vw->vw_flags & VWF_CONSOLE) {
+ 				/* For existing console window. */
+-				EVENTHANDLER_REGISTER(shutdown_pre_sync,
+-				    vt_window_switch, vw, SHUTDOWN_PRI_DEFAULT);
+ #ifdef DEV_SPLASH
+ 				EVENTHANDLER_REGISTER(shutdown_pre_sync,
+ 				    vt_shutdown_splash, vw, SHUTDOWN_PRI_DEFAULT + 1);
+@@ -3484,33 +3216,17 @@ vt_deallocate(const struct vt_driver *drv, void *softc)
+ 	return (0);
+ }
+ 
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1076): there is no other window to move a
++ * display server off before a suspend; the server owns the screen through
++ * its DRM master and restores it itself. Kept for backends that call them.
++ */
+ void
+-vt_suspend(struct vt_device *vd)
++vt_suspend(struct vt_device *vd __unused)
+ {
+-	int error;
+-
+-	if (vt_suspendswitch == 0)
+-		return;
+-	/* Save current window. */
+-	vd->vd_savedwindow = vd->vd_curwindow;
+-	/* Ask holding process to free window and switch to console window */
+-	vt_proc_window_switch(vd->vd_windows[VT_CONSWINDOW]);
+-
+-	/* Wait for the window switch to complete. */
+-	error = 0;
+-	VT_LOCK(vd);
+-	while (vd->vd_curwindow != vd->vd_windows[VT_CONSWINDOW] && error == 0)
+-		error = cv_wait_sig(&vd->vd_winswitch, &vd->vd_lock);
+-	VT_UNLOCK(vd);
+ }
+ 
+ void
+-vt_resume(struct vt_device *vd)
++vt_resume(struct vt_device *vd __unused)
+ {
+-
+-	if (vt_suspendswitch == 0)
+-		return;
+-	/* Switch back to saved window, if any */
+-	vt_proc_window_switch(vd->vd_savedwindow);
+-	vd->vd_savedwindow = NULL;
+ }

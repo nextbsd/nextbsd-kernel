@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Sun, 27 Dec 2026 21:46:34 -0600
+Subject: [PATCH] NextBSD: the console draws when its text changes, not on a
+ timer
+
+nextbsd/nextbsd#1076, stage 2. xnu's video console draws when text
+arrives. vt(4) drew from a 25 Hz callout (vd_timer). The callout was armed
+on each change and kept re-arming itself every 40 ms for as long as the
+previous flush had drawn something. NextBSD's rule is no timers for
+work that can follow an event.
+
+Now every change (terminal output, input echo, scrollback, the mouse,
+the screen coming back from graphics) queues one flush task on vt(4)'s
+own fast taskqueue thread (taskqueue_vtflush). A fast taskqueue is
+needed because teken reports changes with the vtbuf spin lock held, and
+the keyboard and mouse report them from interrupts. A flush already
+queued absorbs later changes, and a change during a running flush runs
+it once more. Nothing wakes up while the text is still, and text shows
+at once instead of up to 40 ms later.
+
+The task flushes with vd_lock held, as the callout did, so a backend
+switch (vt_replace_backend() holds vd_lock and clears the request in
+vt_suspend_flush_timer()) never races it. Before VDF_ASYNC (early boot),
+under kdb and in a panic, vtterm_done() still flushes synchronously. The
+vd_timer and vd_timer_armed fields keep their place in struct vt_device
+for kexts built against it. vd_timer_armed now means a flush is
+requested.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/dev/vt/vt_core.c | 86 +++++++++++++++++++++-----------------------
+ 1 file changed, 41 insertions(+), 45 deletions(-)
+
+diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
+index ba6ca6ef..7672b888 100644
+--- a/sys/dev/vt/vt_core.c
++++ b/sys/dev/vt/vt_core.c
+@@ -54,6 +54,7 @@
+ #include <sys/reboot.h>
+ #include <sys/sbuf.h>
+ #include <sys/systm.h>
++#include <sys/taskqueue.h>
+ #include <sys/terminal.h>
+ 
+ #include <dev/kbd/kbdreg.h>
+@@ -118,7 +119,6 @@ static const struct terminal_class vt_termclass = {
+  * don't want to process kernel messages synchronously, because it
+  * really slows down the system.
+  */
+-#define	VT_TIMERFREQ	25
+ 
+ /* Bell pitch/duration. */
+ #define	VT_BELLDURATION	(SBT_1S / 20)
+@@ -185,6 +185,7 @@ extern struct vt_mouse_cursor vt_default_mouse_pointer;
+ #endif
+ 
+ static void vt_console_postswitch(struct vt_device *);
++static int vt_flush(struct vt_device *);
+ static void vt_resize(struct vt_device *);
+ static void vt_update_static(void *);
+ #ifndef SC_NO_CUTPASTE
+@@ -293,47 +294,65 @@ vt_update_static(void *dummy)
+ 	cv_init(&main_vd->vd_winswitch, "vtwswt");
+ }
+ 
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1076): the console draws when its text
++ * changes, as xnu's video console does, not on a timer. Every change
++ * (terminal output, input echo, scrollback, the mouse, the screen coming
++ * back from graphics) queues one flush on vt(4)'s own taskqueue thread. It
++ * is a fast taskqueue because changes arrive from teken with the vtbuf spin
++ * lock held, and from keyboard and mouse interrupts. A flush already queued
++ * absorbs the rest, and one already running runs once more. There is no
++ * periodic callout, and nothing wakes up while the text is still. The flush
++ * runs with vd_lock held, as the old 25 Hz callout's did, so a backend
++ * switch (which holds vd_lock) never races it. Before VDF_ASYNC (early
++ * boot), under kdb and in a panic, vtterm_done() flushes synchronously as
++ * before.
++ */
++TASKQUEUE_FAST_DEFINE_THREAD(vtflush);
++
+ static void
+-vt_schedule_flush(struct vt_device *vd, int ms)
++vt_flush_task(void *arg, int pending __unused)
+ {
++	struct vt_device *vd = arg;
+ 
+-	if (ms <= 0)
+-		/* Default to initial value. */
+-		ms = 1000 / VT_TIMERFREQ;
+-
+-	callout_schedule(&vd->vd_timer, hz / (1000 / ms));
++	VT_LOCK(vd);
++	if ((vd->vd_flags & VDF_ASYNC) != 0 && vd->vd_timer_armed != 0) {
++		vd->vd_timer_armed = 0;
++		vt_flush(vd);
++	}
++	VT_UNLOCK(vd);
+ }
+ 
++static struct task vt_flush_tq_task;
++
+ void
+-vt_resume_flush_timer(struct vt_window *vw, int ms)
++vt_resume_flush_timer(struct vt_window *vw, int ms __unused)
+ {
+ 	struct vt_device *vd = vw->vw_device;
+ 
+ 	if (vd->vd_curwindow != vw)
+ 		return;
+ 
+-	if (!(vd->vd_flags & VDF_ASYNC) ||
+-	    !atomic_cmpset_int(&vd->vd_timer_armed, 0, 1))
++	if (!(vd->vd_flags & VDF_ASYNC))
+ 		return;
+ 
+-	vt_schedule_flush(vd, ms);
++	vd->vd_timer_armed = 1;
++	taskqueue_enqueue(taskqueue_vtflush, &vt_flush_tq_task);
+ }
+ 
+ static void
+ vt_suspend_flush_timer(struct vt_device *vd)
+ {
+ 	/*
+-	 * As long as this function is called locked, callout_stop()
+-	 * has the same effect like callout_drain() with regard to
+-	 * preventing the callback function from executing.
++	 * Called with vd_lock held: a queued flush finds nothing to do, and a
++	 * running one has already finished (it holds vd_lock while it draws).
+ 	 */
+ 	VT_LOCK_ASSERT(vd, MA_OWNED);
+ 
+-	if (!(vd->vd_flags & VDF_ASYNC) ||
+-	    !atomic_cmpset_int(&vd->vd_timer_armed, 1, 0))
++	if (!(vd->vd_flags & VDF_ASYNC))
+ 		return;
+ 
+-	callout_stop(&vd->vd_timer);
++	vd->vd_timer_armed = 0;
+ }
+ 
+ static int
+@@ -1458,23 +1477,6 @@ vt_flush(struct vt_device *vd)
+ 	return (0);
+ }
+ 
+-static void
+-vt_timer(void *arg)
+-{
+-	struct vt_device *vd;
+-	int changed;
+-
+-	vd = arg;
+-	/* Update screen if required. */
+-	changed = vt_flush(vd);
+-
+-	/* Schedule for next update. */
+-	if (changed)
+-		vt_schedule_flush(vd, 0);
+-	else
+-		vd->vd_timer_armed = 0;
+-}
+-
+ static void
+ vtterm_pre_input(struct terminal *tm)
+ {
+@@ -2963,20 +2965,14 @@ vt_upgrade(struct vt_device *vd)
+ 		/* Attach keyboard. */
+ 		vt_allocate_keyboard(vd);
+ 
+-		/* Init 25 Hz timer. */
+-		callout_init_mtx(&vd->vd_timer, &vd->vd_lock, 0);
+-
+ 		/*
+-		 * Start timer when everything ready.
+-		 * Note that the operations here are purposefully ordered.
+-		 * We need to ensure vd_timer_armed is non-zero before we set
+-		 * the VDF_ASYNC flag. That prevents this function from
+-		 * racing with vt_resume_flush_timer() to update the
+-		 * callout structure.
++		 * NextBSD (#1076): from here on the console draws when its
++		 * text changes (vt_flush_task()); start with one full flush.
+ 		 */
+-		atomic_add_acq_int(&vd->vd_timer_armed, 1);
++		TASK_INIT(&vt_flush_tq_task, 0, vt_flush_task, vd);
++		vd->vd_timer_armed = 1;
+ 		vd->vd_flags |= VDF_ASYNC;
+-		callout_reset(&vd->vd_timer, hz / VT_TIMERFREQ, vt_timer, vd);
++		taskqueue_enqueue(taskqueue_vtflush, &vt_flush_tq_task);
+ 		register_handlers = 1;
+ 	}
+ 
