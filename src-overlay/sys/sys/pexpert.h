@@ -151,6 +151,16 @@ void	PE_late_console_fb(struct fb_info *fb);
  */
 bool	PE_graphics_console_active(void);
 
+/*
+ * NextBSD (E93, nextbsd/nextbsd#1073): true while a display server owns the
+ * screen, from its first DRM master (kPEReleaseScreen) until the last one
+ * is dropped (kPEAcquireScreen): it closed its framebuffer or died, as
+ * xnu's IOFramebuffer open/close. The text console neither draws nor takes
+ * keyboard input meanwhile; the server reads input through evdev. False
+ * after a panic. Lock-free; safe from any context.
+ */
+bool	PE_display_server_active(void);
+
 /* The boot mode PE_init_console() chose: GRAPHICS_MODE or FB_TEXT_MODE. */
 int	PE_boot_display(void);
 
@@ -254,9 +264,12 @@ void	PE_panic_console(void);
  *   i.e. a display server took or released the screen.
  *     dev  the newbus device the DRM driver attached to
  *          (drm_device->dev->bsddev), as for drm_connector_hotplug.
- *   The kernel turns the first acquire into kPEReleaseScreen (keep the
- *   pixels, stop the spinner), as IOFramebuffer does when the WindowServer
- *   opens it. Same context rules as pe_console_op.
+ *   The kernel turns the first master on any device into kPEReleaseScreen
+ *   (keep the pixels, stop the spinner, text off) and the last one dropped
+ *   into kPEAcquireScreen (text back), on graphics and text boots alike,
+ *   as IOFramebuffer does when the WindowServer opens and closes it
+ *   (nextbsd/nextbsd#1073). A crash drops the master when the fd closes.
+ *   Same context rules as pe_console_op.
  * ---------------------------------------------------------------------------
  */
 typedef void (*pe_console_op_fn)(void *, struct fb_info *, int);

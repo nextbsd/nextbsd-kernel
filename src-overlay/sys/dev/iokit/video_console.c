@@ -34,10 +34,17 @@
  *                             whole screen (PE_console_text_generation())
  *   kPEReleaseScreen          a display server owns the screen: stop the
  *                             spinner and keep every pixel, as xnu does;
- *                             text stays off. Ignored once text owns the
- *                             screen. A released spinner never restarts: a
- *                             later kPEAcquireScreen gives text back but
- *                             paints nothing (nextbsd/nextbsd#1065).
+ *                             text goes off, on a text boot too, and stays
+ *                             off until the server gives the screen back.
+ *                             A released spinner never restarts
+ *                             (nextbsd/nextbsd#1065).
+ *   kPEAcquireScreen (again)  the display server gave the screen back
+ *                             (closed its framebuffer, or died): text comes
+ *                             back and vt(4) redraws it whole, as xnu's
+ *                             IOFramebuffer close() re-acquires the console
+ *                             (nextbsd/nextbsd#1073). While a server owns
+ *                             the screen, kPETextScreen is ignored: no text
+ *                             console draws under it.
  *   kPEBaseAddressChange      swap the framebuffer under the spinner's lock
  *                             and keep the geometry, as xnu does; never
  *                             clear. A record of another size or pixel
@@ -138,6 +145,7 @@ static bool vc_progress_enable;
  */
 static bool vc_spinning;
 static bool vc_released;
+static bool vc_server;		/* a display server owns the screen (#1073) */
 static struct fb_info *vc_pending_fb;	/* new geometry, adopted at Enable */
 static u_int vc_progress_step;
 static volatile int vc_text_disabled;
@@ -169,6 +177,12 @@ bool
 PE_graphics_console_active(void)
 {
 	return (vc_text_disabled != 0 && vc_panicked == 0);
+}
+
+bool
+PE_display_server_active(void)
+{
+	return (vc_server && vc_panicked == 0);
 }
 
 u_int
@@ -738,6 +752,16 @@ initialize_screen(PE_Video *info, unsigned int op)
 		break;
 
 	case kPEAcquireScreen:
+		if (vc_server) {
+			/* The display server gave the screen back (#1073). */
+			vc_server = false;
+			vc_progress_set(false, 0);
+			gc_pause_reset();
+			gc_acquired = true;
+			gc_desire_text = false;
+			gc_enable(true);
+			break;
+		}
 		if (gc_acquired)
 			break;
 		/* A released spinner never restarts (#1065). */
@@ -771,6 +795,9 @@ initialize_screen(PE_Video *info, unsigned int op)
 		break;
 
 	case kPETextScreen:
+		/* No text console draws under a display server (#1073). */
+		if (vc_server)
+			break;
 		/*
 		 * NextBSD: after kPEReleaseScreen the screen can still come
 		 * back to text (getty after loginwindow, a display server
@@ -790,20 +817,17 @@ initialize_screen(PE_Video *info, unsigned int op)
 
 	case kPEReleaseScreen:
 		/*
-		 * NextBSD: a text console already owns the screen (getty
-		 * took it with kPETextScreen, or graphics never did):
-		 * there is no splash to release, and turning text off now
-		 * would leave a dead console when the display server
-		 * exits.
+		 * A display server owns the screen until it gives it back
+		 * with kPEAcquireScreen (#1073). On a text boot, or after
+		 * getty took the screen, text goes off too: the server's
+		 * pixels are never drawn over, and the screen comes back to
+		 * text when the server closes the framebuffer or dies.
 		 */
-		if (!vc_text_disabled)
-			break;
+		vc_server = true;
 		if (gc_acquired)
 			vc_released = true;
 		gc_acquired = false;
 		gc_desire_text = false;
-		if (!gc_graphics_boot)
-			break;
 		/* xnu: the display server owns the pixels; text stays off. */
 		gc_enable(false);
 		vc_progress_set(false, 0);
@@ -839,6 +863,8 @@ vc_sysctl_state(SYSCTL_HANDLER_ARGS)
 
 	if (vc_panicked)
 		s = "panic";
+	else if (vc_server)
+		s = "server";
 	else if (!gc_graphics_boot)
 		s = "text";
 	else if (!gc_acquired)
