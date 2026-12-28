@@ -225,6 +225,25 @@ struct ioreg_interest_reg {
 	uint32_t	notify_port;	/* in: mach_port_name_t (recv right name) */
 };
 
+/*
+ * IOREGIOCACK (#1066): Darwin's IOServiceAcknowledgeNotification. Some
+ * interest messages wait for an answer: an IOFramebuffer's
+ * kIOMessageServiceIsSuspended (a display was connected or disconnected)
+ * carries a reference in argument[1], and the framebuffer sends no further
+ * one until a client acknowledges that reference. `id` is the entry the
+ * message came from and `ref` the reference it carried. The caller must
+ * hold a live IOREG_INTEREST_GENERAL watch on `id` that its own process
+ * registered. Returns 0, ENOENT if `id` is not a live entry, EOPNOTSUPP if
+ * the entry takes no acknowledgements, EPERM if the caller has no watch on
+ * it, EINVAL if `ref` is not the outstanding one, ENOSYS on a kernel built
+ * without COMPAT_MACH. Self-contained / fixed-size for 32- and 64-bit ABI
+ * parity.
+ */
+struct ioreg_ack {
+	uint64_t	id;		/* in: registry id of the entry */
+	uint64_t	ref;		/* in: the message's reference */
+};
+
 #define	IOREGIOCROOT	_IOR('R', 1, uint64_t)		   /* get root node id */
 #define	IOREGIOCCHILDREN _IOWR('R', 2, struct ioreg_children) /* enum children */
 #define	IOREGIOCNODE	_IOWR('R', 3, struct ioreg_node)   /* node by id (in id) */
@@ -233,6 +252,7 @@ struct ioreg_interest_reg {
 #define	IOREGIOCWATCH	_IOW('R', 6, struct ioreg_watch_reg) /* register notify */
 #define	IOREGIOCTESTEVENT _IOW('R', 7, struct ioreg_test_event) /* inject event */
 #define	IOREGIOCINTEREST _IOW('R', 8, struct ioreg_interest_reg) /* interest */
+#define	IOREGIOCACK	_IOW('R', 9, struct ioreg_ack)	   /* acknowledge */
 
 #ifdef _KERNEL
 /*
@@ -327,6 +347,19 @@ void	ioreg_message_entry(uint64_t id, uint32_t message, uint64_t arg0,
  */
 typedef void	ioreg_serializer_t(void *arg, struct nvlist *bag);
 int	ioreg_set_serializer(uint64_t id, ioreg_serializer_t *fn, void *arg);
+
+/*
+ * Acknowledgements (#1066), the producer side of IOREGIOCACK.
+ * ioreg_set_ack_handler() gives the live virtual entry `id` a function
+ * that IOREGIOCACK calls, in the caller's thread with no registry lock
+ * held, with `arg`, the caller's watch handle (`client`, as in
+ * ioreg_interest_clients()) and the reference it acknowledges; its return
+ * value is the ioctl's. Lifetime rules as for ioreg_set_serializer(). A
+ * NULL `fn` removes it. Returns 0, or ENOENT if `id` is not a live virtual
+ * entry. May sleep (sx).
+ */
+typedef int	ioreg_ack_handler_t(void *arg, uint64_t client, uint64_t ref);
+int	ioreg_set_ack_handler(uint64_t id, ioreg_ack_handler_t *fn, void *arg);
 
 /*
  * Per-client interest messages (#243), for a sender that messages each

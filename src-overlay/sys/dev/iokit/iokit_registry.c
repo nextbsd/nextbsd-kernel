@@ -118,6 +118,8 @@ struct ioreg_virt {
 	bool		permanent;	/* IOResources: never retired */
 	ioreg_serializer_t *ser;	/* computed keys while live (#239) */
 	void		*ser_arg;
+	ioreg_ack_handler_t *ack;	/* IOREGIOCACK while live (#1066) */
+	void		*ack_arg;
 };
 
 struct ioreg_ent {
@@ -1517,6 +1519,58 @@ ioreg_watch_flush(void)
 	sx_xunlock(&ioreg_watch_lock);
 }
 
+/*
+ * IOREGIOCACK (#1066): IOServiceAcknowledgeNotification. The caller must
+ * hold a live general interest watch on the entry, registered by its own
+ * process: only a client that could have heard the message may answer it.
+ * The entry's handler runs with no registry lock held.
+ */
+static int
+ioreg_ack(struct ioreg_ack *a, struct thread *td)
+{
+#ifdef COMPAT_MACH
+	struct ioreg_watch *w;
+	struct ioreg_ent *e;
+	ioreg_ack_handler_t *fn;
+	void *arg;
+	uint64_t client;
+
+	if (a->id == 0)
+		return (ENOENT);
+	sx_slock(&ioreg_lock);
+	e = ioreg_find_id_locked(a->id);
+	if (e == NULL || e->kind != IOREG_KIND_VIRTUAL ||
+	    e->state != IOREG_STATE_LIVE) {
+		sx_sunlock(&ioreg_lock);
+		return (ENOENT);
+	}
+	fn = e->virt->ack;
+	arg = e->virt->ack_arg;
+	sx_sunlock(&ioreg_lock);
+	if (fn == NULL)
+		return (EOPNOTSUPP);
+
+	client = 0;
+	sx_slock(&ioreg_watch_lock);
+	TAILQ_FOREACH(w, &ioreg_watches, link) {
+		if (w->target == a->id &&
+		    w->interest == IOREG_INTEREST_GENERAL &&
+		    w->pid == td->td_proc->p_pid &&
+		    !iokit_notify_port_dead(w->port)) {
+			client = w->client;
+			break;
+		}
+	}
+	sx_sunlock(&ioreg_watch_lock);
+	if (client == 0)
+		return (EPERM);
+	return (fn(arg, client, a->ref));
+#else
+	(void)a; (void)td;
+	return (ENOSYS);
+#endif
+}
+
 /* ---- /dev/ioregistry ---- */
 
 static d_ioctl_t ioreg_dev_ioctl;
@@ -1549,6 +1603,8 @@ ioreg_dev_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 	case IOREGIOCINTEREST:
 		return (ioreg_interest_register(
 		    (struct ioreg_interest_reg *)data));
+	case IOREGIOCACK:
+		return (ioreg_ack((struct ioreg_ack *)data, td));
 	default:
 		return (ENOTTY);
 	}
@@ -1947,6 +2003,27 @@ ioreg_set_serializer(uint64_t id, ioreg_serializer_t *fn, void *arg)
 	}
 	e->virt->ser = fn;
 	e->virt->ser_arg = (fn != NULL) ? arg : NULL;
+	sx_xunlock(&ioreg_lock);
+	return (0);
+}
+
+/*
+ * ioreg_set_ack_handler: see sys/ioregistry.h. As ioreg_set_serializer.
+ */
+int
+ioreg_set_ack_handler(uint64_t id, ioreg_ack_handler_t *fn, void *arg)
+{
+	struct ioreg_ent *e;
+
+	sx_xlock(&ioreg_lock);
+	e = ioreg_find_id_locked(id);
+	if (e == NULL || e->kind != IOREG_KIND_VIRTUAL ||
+	    e->state != IOREG_STATE_LIVE) {
+		sx_xunlock(&ioreg_lock);
+		return (ENOENT);
+	}
+	e->virt->ack = fn;
+	e->virt->ack_arg = (fn != NULL) ? arg : NULL;
 	sx_xunlock(&ioreg_lock);
 	return (0);
 }
