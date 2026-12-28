@@ -11,8 +11,10 @@
 #   - turns every must-pass / fail-gates row of the base table and of
 #     overlay-nextbsd-kernel.tsv into warn: not this suite's markers, and
 #   - adds the ZFS-* markers zfs-smoke.sh prints and the IOFB-* markers
-#     iofb-smoke.sh prints as must-pass (IOFB-BOOT on amd64 only: arm64's
-#     `virt` machine has no linear console framebuffer on a serial boot).
+#     iofb-smoke.sh prints as must-pass. IOFB-BOOT is must-pass on amd64
+#     only and warn on arm64 (ARCH, from the boot-test step): the `virt`
+#     machine has no linear console framebuffer on a serial boot, so it
+#     self-skips there, and the harness fails a must-pass -SKIP on any arch.
 # Generated from the pinned nextbsd-ci checkout, so a marker added there later
 # is covered without a change here.
 #
@@ -42,8 +44,14 @@ T=$(printf '\t')
 		printf '%s\tnextbsd-kernel\tboth\tmust-pass\tfail\toptions ZFS: compiled into the kernel, checked on a file-backed pool by ci/zfs-smoke.sh\n' "$m"
 	done
 	printf 'IOFB-SELFTEST\tnextbsd-kernel\tboth\tmust-pass\tfail\tIOFramebuffer family (nextbsd/nextbsd#1066): connect counter and ops registration, hw.iokit.framebuffer.selftest via ci/iofb-smoke.sh\n'
-	printf 'IOFB-BOOT\tnextbsd-kernel\tamd64\tmust-pass\tfail\tIOBootFramebuffer (nextbsd/nextbsd#1066) from the console framebuffer, q35 std VGA under OVMF; checked with ioreg by ci/iofb-smoke.sh\n'
+	if [ "${ARCH:-amd64}" = amd64 ]; then
+		printf 'IOFB-BOOT\tnextbsd-kernel\tamd64\tmust-pass\tfail\tIOBootFramebuffer (nextbsd/nextbsd#1066) from the console framebuffer, q35 std VGA under OVMF; checked with ioreg by ci/iofb-smoke.sh\n'
+	else
+		printf 'IOFB-BOOT\tnextbsd-kernel\tamd64\twarn\tfail\tIOBootFramebuffer (nextbsd/nextbsd#1066): arm64 virt has no linear console framebuffer on a serial boot, so ci/iofb-smoke.sh skips it\n'
+	fi
 } > "$OUT"
+want=6
+[ "${ARCH:-amd64}" = amd64 ] || want=5
 n=$(grep -c "${T}must-pass${T}" "$OUT" || true)
-[ "$n" -eq 6 ] || { echo "smoke-overlay: expected 6 must-pass rows, got $n" >&2; exit 1; }
+[ "$n" -eq "$want" ] || { echo "smoke-overlay: expected $want must-pass rows, got $n" >&2; exit 1; }
 echo "smoke-overlay: $(grep -vc '^#' "$OUT") rows in $OUT ($n must-pass)"

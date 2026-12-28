@@ -669,8 +669,8 @@ jobs:
           sparse-checkout: ci
 
       # Same suite as amd64: kernel-smoke.sh, with the ZFS-* and IOFB-*
-      # markers the only must-pass ones (ci/smoke-overlay.sh; IOFB-BOOT is
-      # amd64-only, so its -SKIP here is only logged).
+      # markers the only must-pass ones (ci/smoke-overlay.sh), except
+      # IOFB-BOOT, which is warn on arm64: no linear console framebuffer).
       - name: Boot test (this kernel, self-assembled arm64 image)
         id: boottest
         continue-on-error: true
