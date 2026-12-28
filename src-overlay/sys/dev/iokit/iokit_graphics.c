@@ -66,8 +66,23 @@
  * pixel information, aperture, modes, connection status, EDID, set mode
  * and power. The entry's properties come from the getters each time they
  * are read (ioreg_set_serializer()), so they never go stale and no driver
- * has to push updates. drm.ko announces its devices by eventhandler and
- * registers no ops yet; its entries carry only the connect counter.
+ * has to push updates. The cardN entries drm.ko announces carry only the
+ * connect counter.
+ *
+ * drm.ko's bridge (nextbsd-kernel-extensions-graphics#131). drm.ko is a GPL
+ * kext and links nothing from here, so it reaches iofb_register() through
+ * three eventhandlers it invokes by name, like the ones above:
+ * iofb_bridge_register publishes one IOFramebuffer per active CRTC, driven
+ * by drm.ko's own struct iofb_ops (a copy of the layout in
+ * iokit_graphics.h, the contract), and hands back an opaque handle;
+ * iofb_bridge_unregister retires it; iofb_bridge_connect_change is the
+ * hotplug hook, which only increments the connect counter. The entries sit
+ * under the GPU's newbus node next to cardN, named by drm.ko
+ * ("bochs-drmfb@0"), with org.nextbsd.drm.{Driver,Card,CRTC}. They have no
+ * devnode: a display server still opens the card through cardN.
+ *
+ * EDID. An ops driver with get_edid shows the EDID of the display on its
+ * output as IODisplayEDID (binary) on the IOFramebuffer itself.
  *
  * Connect counter (#1066), IOFramebuffer's connectChange. The hotplug path
  * only increments it: iofb_connect_change() for an ops driver, and each
@@ -371,6 +386,29 @@ iofb_ack_handler(void *arg, uint64_t client, uint64_t ref)
 /* --------------------------------------------------- properties ---- */
 
 /*
+ * IODisplayEDID from get_edid: ask for the size, then the bytes. An EDID
+ * larger than the cap, or one that changed size in between, is left out.
+ */
+static void
+iofb_serialize_edid(struct iofb *fe, nvlist_t *bag)
+{
+	size_t len, got;
+	void *buf;
+
+	if (fe->ops->get_edid == NULL)
+		return;
+	len = 0;
+	if (fe->ops->get_edid(fe->sc, NULL, &len) != 0 || len == 0 ||
+	    len > IOKIT_DISP_EDID_MAX)
+		return;
+	buf = malloc(len, M_IOKITFB, M_WAITOK);
+	got = len;
+	if (fe->ops->get_edid(fe->sc, buf, &got) == 0 && got == len)
+		nvlist_add_binary(bag, "IODisplayEDID", buf, len);
+	free(buf, M_IOKITFB);
+}
+
+/*
  * The IOFramebuffer's computed keys, made on every read: the counter, and
  * for an ops driver what its getters say. Apple's IOFBMemorySize is the
  * aperture's length; the physical base stays in the kernel.
@@ -432,6 +470,7 @@ iofb_serialize(void *arg, nvlist_t *bag)
 		    fe->ops->get_connection(fe->sc, &connected) == 0)
 			nvlist_add_bool(bag, "org.nextbsd.fb.Connected",
 			    connected);
+		iofb_serialize_edid(fe, bag);
 	}
 	sx_sunlock(&iokit_graphics_lock);
 }
@@ -843,6 +882,78 @@ iokit_graphics_message(device_t dev, uint32_t message, uint64_t arg0,
 		ioreg_message_entry(ids[i], message, arg0, arg1, devnode);
 }
 
+/* ------------------------------------------------- drm.ko's bridge ---- */
+
+/*
+ * The contract with drm.ko (graphics drm-kmod patch 0022,
+ * drivers/gpu/drm/drm_iofb_freebsd.c); keep the two identical. drm.ko
+ * invokes these by name, so it loads on a kernel without them and its
+ * handle then stays NULL.
+ *
+ *   iofb_bridge_register(dev, name, driver, card, crtc, ops, sc, &handle)
+ *     dev      the GPU's newbus device (NULL: under IOResources)
+ *     name     the entry's name, "bochs-drmfb@0"
+ *     driver   the DRM driver's name
+ *     card     N in /dev/dri/cardN
+ *     crtc     the CRTC's index
+ *     ops, sc  drm.ko's struct iofb_ops and its argument; they must stay
+ *              valid until iofb_bridge_unregister returns
+ *     handle   in: NULL; out: the entry, or NULL if it couldn't be made
+ *   iofb_bridge_unregister(handle)
+ *     retires the entry; no op is called once it returns
+ *   iofb_bridge_connect_change(handle)
+ *     the hotplug hook: counts one connect change
+ *
+ * Register and unregister sleep, and take this file's sx lock exclusive,
+ * which the getters run under: call them with no DRM lock held that a
+ * getter could need. Connect change takes only a mutex.
+ */
+typedef void (*iofb_bridge_register_fn)(void *, device_t, const char *,
+    const char *, int, int, const struct iofb_ops *, void *, void **);
+typedef void (*iofb_bridge_unregister_fn)(void *, void *);
+typedef void (*iofb_bridge_connect_change_fn)(void *, void *);
+EVENTHANDLER_DECLARE(iofb_bridge_register, iofb_bridge_register_fn);
+EVENTHANDLER_DECLARE(iofb_bridge_unregister, iofb_bridge_unregister_fn);
+EVENTHANDLER_DECLARE(iofb_bridge_connect_change,
+    iofb_bridge_connect_change_fn);
+
+static eventhandler_tag iofb_bridge_reg_tag;
+static eventhandler_tag iofb_bridge_unreg_tag;
+static eventhandler_tag iofb_bridge_cc_tag;
+
+static void
+iofb_bridge_register(void *arg __unused, device_t dev, const char *name,
+    const char *driver, int card, int crtc, const struct iofb_ops *ops,
+    void *sc, void **handle)
+{
+	nvlist_t *props;
+
+	if (handle == NULL || *handle != NULL || name == NULL || ops == NULL)
+		return;
+	props = nvlist_create(0);
+	if (driver != NULL && driver[0] != '\0')
+		nvlist_add_string(props, "org.nextbsd.drm.Driver", driver);
+	if (card >= 0)
+		nvlist_add_number(props, "org.nextbsd.drm.Card",
+		    (uint64_t)card);
+	if (crtc >= 0)
+		nvlist_add_number(props, "org.nextbsd.drm.CRTC",
+		    (uint64_t)crtc);
+	*handle = iofb_register(dev, name, ops, sc, props);
+}
+
+static void
+iofb_bridge_unregister(void *arg __unused, void *handle)
+{
+	iofb_unregister(handle);
+}
+
+static void
+iofb_bridge_connect_change(void *arg __unused, void *handle)
+{
+	iofb_connect_change(handle);
+}
+
 /* ------------------------------------------------ boot framebuffer ---- */
 
 /*
@@ -1204,6 +1315,78 @@ iofb_selftest_register(void)
 	return (rv);
 }
 
+/* A fake EDID: the base block header and 120 bytes of anything. */
+static int
+iofb_selftest_edid(void *sc __unused, void *buf, size_t *len)
+{
+	static const uint8_t hdr[8] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff,
+	    0xff, 0 };
+	size_t want = 128, n;
+
+	if (buf != NULL) {
+		n = MIN(*len, want);
+		memset(buf, 0x5a, n);
+		memcpy(buf, hdr, MIN(n, sizeof(hdr)));
+	}
+	*len = want;
+	return (0);
+}
+
+static const struct iofb_ops iofb_selftest_bridge_ops = {
+	.get_pixel_info = iofb_selftest_pixel_info,
+	.get_edid = iofb_selftest_edid,
+};
+
+/*
+ * drm.ko's path: register, count a change and retire through the
+ * eventhandlers, by name, as drm.ko does.
+ */
+static int
+iofb_selftest_bridge(void)
+{
+	struct iofb_selftest_sc sc = { -1, 0 };
+	struct iofb *fe;
+	void *handle;
+	nvlist_t *bag;
+	const void *edid;
+	size_t len;
+	uint64_t id;
+	int rv;
+
+	handle = NULL;
+	EVENTHANDLER_INVOKE(iofb_bridge_register, NULL,
+	    "IOFramebufferBridgeSelfTest", "selftest", 9, 3,
+	    &iofb_selftest_bridge_ops, &sc, &handle);
+	fe = handle;
+	if (fe == NULL || (id = iofb_registry_id(fe)) == 0)
+		return (30);
+	rv = 0;
+	EVENTHANDLER_INVOKE(iofb_bridge_connect_change, handle);
+	taskqueue_drain(taskqueue_thread, &fe->cc_task);
+	bag = nvlist_create(0);
+	iofb_serialize((void *)(uintptr_t)id, bag);
+	if (!nvlist_exists_number(bag, "org.nextbsd.fb.ConnectChangeCount") ||
+	    nvlist_get_number(bag, "org.nextbsd.fb.ConnectChangeCount") != 1)
+		rv = 31;
+	else if (!nvlist_exists_binary(bag, "IODisplayEDID"))
+		rv = 32;
+	else {
+		edid = nvlist_get_binary(bag, "IODisplayEDID", &len);
+		if (len != 128 || ((const uint8_t *)edid)[1] != 0xff ||
+		    ((const uint8_t *)edid)[127] != 0x5a)
+			rv = 33;
+	}
+	nvlist_destroy(bag);
+	EVENTHANDLER_INVOKE(iofb_bridge_unregister, handle);
+	if (rv == 0) {
+		sx_slock(&iokit_graphics_lock);
+		if (iokit_fb_find_id_locked(id) != NULL)
+			rv = 34;
+		sx_sunlock(&iokit_graphics_lock);
+	}
+	return (rv);
+}
+
 static int iofb_selftest_result = -1;	/* -1: never run */
 
 static int
@@ -1220,6 +1403,8 @@ iokit_sysctl_selftest(SYSCTL_HANDLER_ARGS)
 	val = iofb_selftest_counter();
 	if (val == 0)
 		val = iofb_selftest_register();
+	if (val == 0)
+		val = iofb_selftest_bridge();
 	iofb_selftest_result = val;
 	return (0);
 }
@@ -1245,6 +1430,12 @@ iokit_graphics_init(void *arg __unused)
 	TASK_INIT(&iokit_disp_task, 0, iokit_disp_deliver, NULL);
 	iokit_disp_tag = EVENTHANDLER_REGISTER(drm_connector_probed,
 	    iokit_disp_probed, NULL, EVENTHANDLER_PRI_ANY);
+	iofb_bridge_reg_tag = EVENTHANDLER_REGISTER(iofb_bridge_register,
+	    iofb_bridge_register, NULL, EVENTHANDLER_PRI_ANY);
+	iofb_bridge_unreg_tag = EVENTHANDLER_REGISTER(iofb_bridge_unregister,
+	    iofb_bridge_unregister, NULL, EVENTHANDLER_PRI_ANY);
+	iofb_bridge_cc_tag = EVENTHANDLER_REGISTER(iofb_bridge_connect_change,
+	    iofb_bridge_connect_change, NULL, EVENTHANDLER_PRI_ANY);
 }
 SYSINIT(iokit_graphics, SI_SUB_DRIVERS, SI_ORDER_ANY, iokit_graphics_init,
     NULL);
