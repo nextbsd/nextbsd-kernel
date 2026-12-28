@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Joe Maloney <jpm820@gmail.com>
-Date: Sun, 27 Dec 2026 20:34:01 -0600
+Date: Sun, 27 Dec 2026 20:41:41 -0600
 Subject: [PATCH] NextBSD: framebuffer drivers report their framebuffers to the
  platform expert
 
@@ -33,7 +33,8 @@ the framebuffer to:
   0009-0011 in nextbsd-kernel-extensions-graphics), and its departure
   moves there too.
 - vt_fb_init() clears a framebuffer only when graphics do not own the
-  screen (PE_graphics_console_active()).
+  screen (PE_graphics_console_active()); that part is in patch 0156, with
+  the rest of vt(4)'s platform-expert glue.
 
 Patch 0098 is retired. On a text boot (-v, -s, a serial console, no
 framebuffer) none of the new calls do anything, so verbose and serial
@@ -44,10 +45,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  sys/dev/fb/fbd.c                  | 18 +++++++++++++
  sys/dev/virtio/gpu/virtio_gpu.c   | 43 +++++++++++++++++++------------
  sys/dev/vt/hw/efifb/efifb.c       |  9 +++++++
- sys/dev/vt/hw/fb/vt_fb.c          | 11 +++++---
  sys/dev/vt/hw/simplefb/simplefb.c |  9 +++++++
  sys/dev/vt/hw/vbefb/vbefb.c       |  9 +++++++
- 6 files changed, 78 insertions(+), 21 deletions(-)
+ 5 files changed, 71 insertions(+), 17 deletions(-)
 
 diff --git a/sys/dev/fb/fbd.c b/sys/dev/fb/fbd.c
 index f74c11bbf86b..9256a4013f83 100644
@@ -216,29 +216,6 @@ index ad49b6735998..e5ed2ce3ff84 100644
  	vt_fb_init(vd);
  
  	return (CN_INTERNAL);
-diff --git a/sys/dev/vt/hw/fb/vt_fb.c b/sys/dev/vt/hw/fb/vt_fb.c
-index 9d4cd8400e42..d7f2fc378bab 100644
---- a/sys/dev/vt/hw/fb/vt_fb.c
-+++ b/sys/dev/vt/hw/fb/vt_fb.c
-@@ -551,11 +551,14 @@ vt_fb_init(struct vt_device *vd)
- 		c = bg;
- 	}
- 	/*
--	 * Clear the screen, unless this is the booter's framebuffer on a
--	 * NextBSD graphics boot: then the boot splash is painted instead
--	 * and owns the screen (E19, kPEAcquireScreen).
-+	 * Clear the screen, unless graphics own it on a NextBSD graphics
-+	 * boot. The framebuffer driver reported this framebuffer to the
-+	 * platform expert before handing it over (E93, nextbsd/nextbsd#1067):
-+	 * the booter's framebuffer already shows the boot splash
-+	 * (kPEAcquireScreen), and any later one has had it painted in
-+	 * (kPERefreshBootGraphics) before its first scanout.
- 	 */
--	if (!PE_boot_console_fb(info))
-+	if (!PE_graphics_console_active())
- 		vd->vd_driver->vd_blank(vd, c);
- 
- 	/* Wakeup screen. KMS need this. */
 diff --git a/sys/dev/vt/hw/simplefb/simplefb.c b/sys/dev/vt/hw/simplefb/simplefb.c
 index 6983b41b3888..539def5fb812 100644
 --- a/sys/dev/vt/hw/simplefb/simplefb.c
