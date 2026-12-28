@@ -287,9 +287,10 @@ pe_video_from_fb(PE_Video *v, const struct fb_info *fb)
  * the decision was graphics (no -v, -s, -a, no serial console requested)
  * and nothing else has claimed the console yet, build PE_state.video from
  * the firmware framebuffer and enter kPEGraphicsMode, as xnu's ARM
- * PE_init_platform() does from the device tree's video record. vt(4)'s
- * first vd_init on it then sends kPEAcquireScreen (PE_boot_console_fb()),
- * which paints the compiled-in splash and starts the spinner. The style
+ * PE_init_platform() does from the device tree's video record. The driver
+ * then offers it with PE_console_fb_arriving(), which sends
+ * kPEAcquireScreen (PE_boot_console_fb()): the compiled-in splash is
+ * painted and the spinner starts before vt(4) sees the framebuffer. The style
  * is the compiled-in kenv (config/rpi5.env), read at cninit.
  *
  * virtio_gpu(4) calls it too, for a virtio-gpu VM: the loader asked for
@@ -340,6 +341,60 @@ PE_initialize_console_fb(struct fb_info *fb, int op)
 	pe_video_from_fb(&v, fb);
 	vc_console_fb(fb, op);
 	return (PE_initialize_console(&v, op));
+}
+
+/*
+ * NextBSD (E93, nextbsd/nextbsd#1067): a framebuffer driver reports its
+ * framebuffer to the platform expert itself, as xnu's IOFramebuffer does
+ * through setConsoleInfo(), and vt(4) is only the text renderer it hands
+ * the framebuffer to. See <sys/pexpert.h>. drm-kmod sends the same ops
+ * through the pe_console_op eventhandler (drm-kmod-patch 0009-0011 in
+ * nextbsd-kernel-extensions-graphics).
+ *
+ * Arriving: the booter's framebuffer is adopted as it is
+ * (PE_boot_console_fb(), kPEAcquireScreen). Any other framebuffer that
+ * arrives while graphics own the screen is a console move: the spinner
+ * pauses (kPEDisableScreen) and the boot graphics are painted into the new
+ * buffer (kPERefreshBootGraphics), so its first scanout already shows the
+ * splash; the driver then hands it to vt(4), which does not clear it, and
+ * Arrived moves the console onto it (kPEBaseAddressChange) and resumes
+ * (kPEEnableScreen). On a text boot neither does anything.
+ */
+bool
+PE_console_fb_arriving(struct fb_info *fb)
+{
+	if (fb == NULL || pe_boot_display != GRAPHICS_MODE)
+		return (false);
+	if (PE_boot_console_fb(fb))
+		return (false);
+	if (!PE_graphics_console_active())
+		return (false);
+	PE_initialize_console(NULL, kPEDisableScreen);
+	PE_initialize_console_fb(fb, kPERefreshBootGraphics);
+	return (true);
+}
+
+void
+PE_console_fb_arrived(struct fb_info *fb, bool adopted)
+{
+	if (adopted && fb != NULL && PE_graphics_console_active())
+		PE_initialize_console_fb(fb, kPEBaseAddressChange);
+	PE_initialize_console(NULL, kPEEnableScreen);
+}
+
+/*
+ * Departing: the driver is about to free `fb'. The spinner forgets it, and
+ * its flush, before this returns (the patch 0058 race, for the spinner);
+ * with nothing left to draw on, it stays idle until the next framebuffer
+ * arrives.
+ */
+void
+PE_console_fb_departing(struct fb_info *fb)
+{
+	if (fb == NULL || pe_boot_display != GRAPHICS_MODE)
+		return;
+	PE_initialize_console_fb(fb, kPEDisableScreen);
+	PE_initialize_console(NULL, kPEEnableScreen);
 }
 
 /*

@@ -177,14 +177,34 @@ int	PE_boot_display(void);
 bool	PE_boot_video_mode(uint32_t *width, uint32_t *height);
 
 /*
- * vt(4) glue (NextBSD).
+ * Framebuffer drivers (NextBSD, E93 nextbsd/nextbsd#1067). As xnu's
+ * IOFramebuffer reports the console's framebuffer to the platform expert
+ * itself (setConsoleInfo() -> PE_initialize_console()), every NextBSD
+ * framebuffer driver reports its framebuffer's arrival and departure here,
+ * and vt(4) is only the text renderer it hands the framebuffer to: vt(4)
+ * neither sends console ops nor decides who owns the screen.
  *
- * PE_boot_console_fb(): vt_fb_init() offers each framebuffer it brings up
- * instead of blanking it. When it is the booter's framebuffer on a graphics
- * boot, the platform expert takes it as the console framebuffer, sends
- * kPEAcquireScreen (paint the whole splash, start the spinner) and returns
- * true: vt(4) must not blank it. Otherwise false, and vt(4) blanks as
- * always.
+ * PE_boot_console_fb(): the driver of the booter's framebuffer (efifb,
+ * vbefb, simplefb at cninit; bcm2835_fbd or virtio_gpu after
+ * PE_late_console_fb()) offers it before it hands it to vt(4). When it is
+ * the booter's framebuffer on a graphics boot, the platform expert takes it
+ * as the console framebuffer, sends kPEAcquireScreen (paint the whole
+ * splash, start the spinner) and returns true. Otherwise false.
+ *
+ * PE_console_fb_arriving() / PE_console_fb_arrived(): bracket handing a
+ * framebuffer to vt(4) after boot (fbd(4) drivers, virtio_gpu; drm-kmod
+ * sends the same ops through pe_console_op). Arriving offers it as the boot
+ * framebuffer and, if it is not, while graphics own the screen sends
+ * kPEDisableScreen (pause the spinner) and kPERefreshBootGraphics into it,
+ * so its first scanout already shows the splash; it returns true when an
+ * Arrived must follow. Arrived sends kPEBaseAddressChange to it when vt(4)
+ * adopted it (`adopted'), then kPEEnableScreen. vt(4) never clears a
+ * framebuffer while PE_graphics_console_active().
+ *
+ * PE_console_fb_departing(): a driver is about to free `fb': the spinner
+ * forgets it and its flush before this returns (kPEDisableScreen(fb), then
+ * kPEEnableScreen; the spinner has nothing to draw on until the next
+ * framebuffer arrives). A no-op on a text boot.
  *
  * PE_console_text_generation(): bumped each time graphics hand the screen
  * back to text (kPETextScreen, panic). vt(4) redraws the whole screen
@@ -197,6 +217,9 @@ bool	PE_boot_video_mode(uint32_t *width, uint32_t *height);
  * It must not sleep. NULL unregisters.
  */
 bool	PE_boot_console_fb(struct fb_info *fb);
+bool	PE_console_fb_arriving(struct fb_info *fb);
+void	PE_console_fb_arrived(struct fb_info *fb, bool adopted);
+void	PE_console_fb_departing(struct fb_info *fb);
 u_int	PE_console_text_generation(void);
 typedef void pe_fb_flush_t(struct fb_info *fb, u_int x, u_int y, u_int w,
 	    u_int h);
