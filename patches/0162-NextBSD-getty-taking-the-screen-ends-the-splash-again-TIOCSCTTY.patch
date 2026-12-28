@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pkgdemon <pkgdemonteam@gmail.com>
+Date: Mon, 28 Dec 2026 05:06:27 -0600
+Subject: [PATCH] NextBSD: getty taking the screen ends the splash again
+ (TIOCSCTTY)
+
+nextbsd/nextbsd#1137 (E93). On a graphics boot with no display server
+the splash ends when getty makes the screen's tty its controlling
+terminal: ttydev_ioctl() invokes the pe_tty_ctty eventhandler after a
+successful TIOCSCTTY, and vt(4) turns that into kPETextScreen (patch
+0156, from 0100).
+
+releng/15.2 moved TIOCSCTTY, TIOCNOTTY and TIOCSPGRP to an early return
+at the top of ttydev_ioctl() (ttydev_ioctl_proctree(), under
+proctree_lock). The hook stayed at the end of the function, which
+TIOCSCTTY no longer reaches, so it never ran: getty took ttyv0, the
+login prompt was drawn behind the splash, and
+hw.iokit.console.state stayed "graphics" for good. Seen on the Server
+image 27.1.0-9 (arm64, qemu virt with virtio-gpu, no serial port in
+ConOut): getty on ttyv0 with ttyv0 as its controlling terminal, the
+state graphics; DTrace showed TIOCSCTTY returning 0 and
+vt_pe_tty_ctty() never called.
+
+The hook now runs on the TIOCSCTTY path itself, after
+ttydev_ioctl_proctree() returns with no lock held, and the dead copy at
+the end of the function is gone. No timer, no polling: the event is
+still getty's own login_tty().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/kern/tty.c | 24 ++++++++++++++----------
+ 1 file changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/sys/kern/tty.c b/sys/kern/tty.c
+index 7dda37d..91e01bf 100644
+--- a/sys/kern/tty.c
++++ b/sys/kern/tty.c
+@@ -787,8 +787,20 @@ ttydev_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag,
+ 	struct tty *tp = dev->si_drv1;
+ 	int error;
+ 
+-	if (cmd == TIOCNOTTY || cmd == TIOCSCTTY || cmd == TIOCSPGRP)
+-		return (ttydev_ioctl_proctree(tp, cmd, data, td));
++	if (cmd == TIOCNOTTY || cmd == TIOCSCTTY || cmd == TIOCSPGRP) {
++		error = ttydev_ioctl_proctree(tp, cmd, data, td);
++		/*
++		 * NextBSD (E19, E93): a session took this tty as its
++		 * controlling terminal.  On the screen's text console that is
++		 * getty taking the screen, the one point where the boot
++		 * splash gives way to a text console.  TIOCSCTTY returns
++		 * here, through the proctree path, and never reaches the end
++		 * of this function (nextbsd/nextbsd#1137).
++		 */
++		if (cmd == TIOCSCTTY && error == 0)
++			EVENTHANDLER_INVOKE(pe_tty_ctty, tp);
++		return (error);
++	}
+ 
+ 	error = ttydev_enter(tp);
+ 	if (error)
+@@ -865,14 +877,6 @@ ttydev_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag,
+ 	error = tty_ioctl(tp, cmd, data, fflag, td);
+ done:	tty_unlock(tp);
+ 
+-	/*
+-	 * NextBSD (E19): a session took this tty as its controlling
+-	 * terminal.  On the splash VT that is getty taking the screen, the
+-	 * one point where the boot splash gives way to a text console.
+-	 */
+-	if (cmd == TIOCSCTTY && error == 0)
+-		EVENTHANDLER_INVOKE(pe_tty_ctty, tp);
+-
+ 	return (error);
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
