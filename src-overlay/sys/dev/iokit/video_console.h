@@ -36,8 +36,8 @@ int	vc_sysctl_state(SYSCTL_HANDLER_ARGS);
  * seam: the console terminal (teken, through the terminal class) changes
  * text only through the gc_*() calls below, and the registered renderer
  * keeps the text (vt(4)'s vtbuf, NextBSD's gc_buffer) and draws it.
- * vt(4) registers itself (vt_gc_ops, vt_core.c) before the console prints
- * anything; until then the calls do nothing.
+ * The console terminal takes the renderer's gc_ops (vt(4)'s vt_gc_ops) when
+ * it is probed, before it prints anything; until then the calls do nothing.
  *
  * There is one console and one text screen, so the calls take no screen
  * argument. The text-changing ops are called between gc_lock() and
@@ -56,6 +56,25 @@ struct gc_ops {
 	void	(*gc_unlock)(void *);
 	void	(*gc_update)(void *, bool now);
 };
+
+/*
+ * The console terminal (E93, nextbsd/nextbsd#1076). The video console owns
+ * the console's terminal: the struct terminal behind /dev/console, its
+ * teken emulator and its console device (video_console.c, vc_consterm).
+ * Text changes go to the renderer's gc_ops. Everything that is not drawing
+ * (the keyboard, kdb grab, the tty's ioctls and mmap, the bell, terminal
+ * parameters and the console probe) goes to the renderer's terminal class
+ * callbacks, with the terminal's softc set to the renderer's softc. A
+ * renderer declares itself with VC_RENDERER() so the console finds it at
+ * cninit, before any SYSINIT has run, as vt(4) finds its backends.
+ */
+struct vc_renderer {
+	const struct gc_ops		*vr_gc;
+	const struct terminal_class	*vr_term;
+	void				*vr_softc;
+};
+#define	VC_RENDERER(name)	DATA_SET(vc_renderer_set, name)
+SET_DECLARE(vc_renderer_set, const struct vc_renderer);
 
 void	gc_set_ops(const struct gc_ops *ops, void *softc);
 void	gc_paint_char(const term_pos_t *p, term_char_t c);

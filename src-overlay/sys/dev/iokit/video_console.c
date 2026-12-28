@@ -99,6 +99,9 @@
 #include <sys/sysctl.h>
 #include <sys/nbsd_boot_video.h>
 #include <sys/pexpert.h>
+#include <sys/cons.h>
+#include <sys/kdb.h>
+#include <sys/terminal.h>
 
 #include <machine/atomic.h>
 #include <machine/cpu.h>
@@ -174,6 +177,219 @@ void
 gc_update(bool now)
 {
 	GC_CALL(gc_update, now);
+}
+
+/*
+ * The console terminal (E93, nextbsd/nextbsd#1076), see
+ * <dev/iokit/video_console.h>. xnu's video console is the console: its
+ * terminal emulator writes through gc_ops into gc_buffer. Here the console
+ * terminal is this file's, teken is its emulator, and text goes through
+ * gc_ops to the renderer; the renderer's terminal class does the rest.
+ */
+static const struct vc_renderer *vc_renderer;
+
+static tc_bell_t	vcterm_bell;
+static tc_cursor_t	vcterm_cursor;
+static tc_putchar_t	vcterm_putchar;
+static tc_fill_t	vcterm_fill;
+static tc_copy_t	vcterm_copy;
+static tc_pre_input_t	vcterm_pre_input;
+static tc_post_input_t	vcterm_post_input;
+static tc_param_t	vcterm_param;
+static tc_done_t	vcterm_done;
+static tc_cnprobe_t	vcterm_cnprobe;
+static tc_cngetc_t	vcterm_cngetc;
+static tc_cngrab_t	vcterm_cngrab;
+static tc_cnungrab_t	vcterm_cnungrab;
+static tc_opened_t	vcterm_opened;
+static tc_ioctl_t	vcterm_ioctl;
+static tc_mmap_t	vcterm_mmap;
+
+static const struct terminal_class vc_termclass = {
+	.tc_bell	= vcterm_bell,
+	.tc_cursor	= vcterm_cursor,
+	.tc_putchar	= vcterm_putchar,
+	.tc_fill	= vcterm_fill,
+	.tc_copy	= vcterm_copy,
+	.tc_pre_input	= vcterm_pre_input,
+	.tc_post_input	= vcterm_post_input,
+	.tc_param	= vcterm_param,
+	.tc_done	= vcterm_done,
+	.tc_cnprobe	= vcterm_cnprobe,
+	.tc_cngetc	= vcterm_cngetc,
+	.tc_cngrab	= vcterm_cngrab,
+	.tc_cnungrab	= vcterm_cnungrab,
+	.tc_opened	= vcterm_opened,
+	.tc_ioctl	= vcterm_ioctl,
+	.tc_mmap	= vcterm_mmap,
+};
+
+/* The console. Its softc is the renderer's, set when it is probed. */
+TERMINAL_DECLARE_EARLY(vc_consterm, vc_termclass, NULL);
+
+/* The renderer's terminal class, once the console has been probed. */
+#define	VC_TERM()	(vc_renderer != NULL ? vc_renderer->vr_term : NULL)
+
+static void
+vcterm_bell(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_bell != NULL)
+		tc->tc_bell(tm);
+}
+
+static void
+vcterm_cursor(struct terminal *tm __unused, const term_pos_t *p)
+{
+
+	gc_update_cursor(p);
+}
+
+static void
+vcterm_putchar(struct terminal *tm __unused, const term_pos_t *p,
+    term_char_t c)
+{
+
+	gc_paint_char(p, c);
+}
+
+static void
+vcterm_fill(struct terminal *tm __unused, const term_rect_t *r,
+    term_char_t c)
+{
+
+	gc_clear_rect(r, c);
+}
+
+static void
+vcterm_copy(struct terminal *tm __unused, const term_rect_t *r,
+    const term_pos_t *p)
+{
+
+	gc_copy_rect(r, p);
+}
+
+static void
+vcterm_pre_input(struct terminal *tm __unused)
+{
+
+	gc_lock();
+}
+
+static void
+vcterm_post_input(struct terminal *tm __unused)
+{
+
+	gc_unlock();
+}
+
+static void
+vcterm_param(struct terminal *tm, int cmd, unsigned int arg)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_param != NULL)
+		tc->tc_param(tm, cmd, arg);
+}
+
+/*
+ * The end of a batch of output. The renderer's own done callback gets the
+ * console ready for kdb or a panic (it puts the console back on the screen
+ * a display server had); then the text is drawn: at once under kdb or in
+ * a panic, else from the renderer's thread.
+ */
+static void
+vcterm_done(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_done != NULL)
+		tc->tc_done(tm);
+	gc_update(kdb_active || KERNEL_PANICKED());
+}
+
+/*
+ * cninit: pick the renderer (the highest-priority one wins if a kernel
+ * ever has two; NextBSD has vt(4)), adopt its softc and gc_ops, and let it
+ * probe the screen.
+ */
+static void
+vcterm_cnprobe(struct terminal *tm, struct consdev *cp)
+{
+	const struct vc_renderer * const *rp;
+
+	if (vc_renderer == NULL) {
+		SET_FOREACH(rp, vc_renderer_set) {
+			vc_renderer = *rp;
+			break;
+		}
+	}
+	if (vc_renderer == NULL || vc_renderer->vr_term->tc_cnprobe == NULL) {
+		cp->cn_pri = CN_DEAD;
+		return;
+	}
+	tm->tm_softc = vc_renderer->vr_softc;
+	gc_set_ops(vc_renderer->vr_gc, vc_renderer->vr_softc);
+	vc_renderer->vr_term->tc_cnprobe(tm, cp);
+}
+
+static int
+vcterm_cngetc(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc == NULL || tc->tc_cngetc == NULL)
+		return (-1);
+	return (tc->tc_cngetc(tm));
+}
+
+static void
+vcterm_cngrab(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_cngrab != NULL)
+		tc->tc_cngrab(tm);
+}
+
+static void
+vcterm_cnungrab(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_cnungrab != NULL)
+		tc->tc_cnungrab(tm);
+}
+
+static void
+vcterm_opened(struct terminal *tm, int opened)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_opened != NULL)
+		tc->tc_opened(tm, opened);
+}
+
+static int
+vcterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data, struct thread *td)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc == NULL || tc->tc_ioctl == NULL)
+		return (ENOIOCTL);
+	return (tc->tc_ioctl(tm, cmd, data, td));
+}
+
+static int
+vcterm_mmap(struct terminal *tm, vm_ooffset_t offset, vm_paddr_t *paddr,
+    int nprot, vm_memattr_t *memattr)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc == NULL || tc->tc_mmap == NULL)
+		return (-1);
+	return (tc->tc_mmap(tm, offset, paddr, nprot, memattr));
 }
 
 static struct mtx vc_progress_lock;
