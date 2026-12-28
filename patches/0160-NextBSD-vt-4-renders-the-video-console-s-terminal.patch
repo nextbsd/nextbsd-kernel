@@ -35,7 +35,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 23 insertions(+), 10 deletions(-)
 
 diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
-index fa4af046..7b3d0a56 100644
+index 41476f08..6c234266 100644
 --- a/sys/dev/vt/vt_core.c
 +++ b/sys/dev/vt/vt_core.c
 @@ -200,7 +200,6 @@ SET_DECLARE(vt_drv_set, struct vt_driver);
@@ -68,7 +68,7 @@ index fa4af046..7b3d0a56 100644
  
  /*
   * Right after kmem is done to allow early drivers to use locking and allocate
-@@ -1105,6 +1107,18 @@ static const struct gc_ops vt_gc_ops = {
+@@ -1106,6 +1108,18 @@ static const struct gc_ops vt_gc_ops = {
  	.gc_update		= vt_gc_update,
  };
  
@@ -87,7 +87,7 @@ index fa4af046..7b3d0a56 100644
  static void
  vtterm_cursor(struct terminal *tm __unused, const term_pos_t *p)
  {
-@@ -1605,9 +1619,8 @@ vtterm_done(struct terminal *tm)
+@@ -1606,9 +1620,8 @@ vtterm_done(struct terminal *tm)
  				vd->vd_driver->vd_postswitch(vd);
  		}
  		vd->vd_flags &= ~VDF_SPLASH;
@@ -99,7 +99,7 @@ index fa4af046..7b3d0a56 100644
  }
  
  #ifdef DEV_SPLASH
-@@ -1805,6 +1818,9 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
+@@ -1806,6 +1819,9 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
  	struct winsize wsz;
  	const term_attr_t *a;
  
@@ -109,7 +109,7 @@ index fa4af046..7b3d0a56 100644
  	if (!vty_enabled(VTY_VT))
  		return;
  
-@@ -1812,9 +1828,6 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
+@@ -1813,9 +1829,6 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
  		/* Initialization already done. */
  		return;
  
