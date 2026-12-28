@@ -406,7 +406,9 @@ ioreg_linger_locked(struct ioreg_ent *e)
 
 /*
  * Copy a producer's extra keys into a property bag. The registry's own keys
- * win; only the types libIOKit converts (string, number, bool) are copied.
+ * win; only the types libIOKit converts are copied: string (CFString),
+ * number (CFNumber), bool (CFBoolean) and binary (CFData, an OSData on
+ * Darwin, e.g. IODisplayEDID; nextbsd/nextbsd#1064).
  */
 static void
 ioreg_bag_merge(nvlist_t *bag, const nvlist_t *extra)
@@ -431,6 +433,14 @@ ioreg_bag_merge(nvlist_t *bag, const nvlist_t *extra)
 		case NV_TYPE_BOOL:
 			nvlist_add_bool(bag, key, nvlist_get_bool(extra, key));
 			break;
+		case NV_TYPE_BINARY: {
+			const void *data;
+			size_t size;
+
+			data = nvlist_get_binary(extra, key, &size);
+			nvlist_add_binary(bag, key, data, size);
+			break;
+		}
 		default:
 			break;
 		}
