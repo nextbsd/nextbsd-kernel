@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Sun, 27 Dec 2026 22:03:14 -0600
+Subject: [PATCH] NextBSD: the console terminal changes text through the video
+ console's gc_ops
+
+nextbsd/nextbsd#1076, stage 2, renderer step (a). xnu's terminal
+emulator changes the screen's text only through the video console's
+gc_ops: paint_char, clear_screen, scroll, the cursor ops. The renderer
+behind them keeps the text in gc_buffer, so it can redraw the screen when
+it gets it back.
+
+The NextBSD video console now has the same seam (gc_*() in
+<dev/iokit/video_console.h>). vt(4)'s terminal class goes through it for
+every text change:
+- putchar, fill and copy;
+- the cursor position and visibility;
+- the text lock around input;
+- the draw at the end of a batch.
+
+vt(4) registers itself as the renderer (vt_gc_ops), with its console
+window as the softc, in vtterm_cnprobe() before the console prints
+anything. vt_gc_ops does what the terminal callbacks did before: vtbuf
+keeps the text (the gc_buffer) and vt_flush() draws it. That includes
+the panic guards. A draw happens at once when asked (kdb and panic) or
+before VDF_ASYNC, and otherwise through the flush task queued when the
+text changes.
+
+No behaviour change. The next steps move the terminal class into the
+video console, and then drop vt_window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/dev/vt/vt_core.c | 158 +++++++++++++++++++++++++++++++++----------
+ 1 file changed, 122 insertions(+), 36 deletions(-)
+
+diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
+index 7672b888..41476f08 100644
+--- a/sys/dev/vt/vt_core.c
++++ b/sys/dev/vt/vt_core.c
+@@ -59,6 +59,7 @@
+ 
+ #include <dev/kbd/kbdreg.h>
+ #include <dev/vt/vt.h>
++#include <dev/iokit/video_console.h>
+ 
+ #if defined(__i386__) || defined(__amd64__)
+ #include <machine/psl.h>
+@@ -1004,37 +1005,136 @@ vtterm_beep(struct terminal *tm, u_int param)
+ 	sysbeep(freq, period);
+ }
+ 
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1076): the console terminal changes text
++ * only through the video console's gc_ops (<dev/iokit/video_console.h>),
++ * as xnu's terminal emulator does, and vt(4) is the renderer behind them:
++ * vt_gc_ops below keep the text in the window's vtbuf (the gc_buffer) and
++ * draw it with the backend. There is one console window, vt_conswindow,
++ * and it is the renderer's softc.
++ */
+ static void
+-vtterm_cursor(struct terminal *tm, const term_pos_t *p)
++vt_gc_paint_char(void *arg, const term_pos_t *p, term_char_t c)
+ {
+-	struct vt_window *vw = tm->tm_softc;
++	struct vt_window *vw = arg;
++
++	vtbuf_putchar(&vw->vw_buf, p, c);
++}
++
++static void
++vt_gc_clear_rect(void *arg, const term_rect_t *r, term_char_t c)
++{
++	struct vt_window *vw = arg;
++
++	vtbuf_fill(&vw->vw_buf, r, c);
++}
++
++static void
++vt_gc_copy_rect(void *arg, const term_rect_t *r, const term_pos_t *p)
++{
++	struct vt_window *vw = arg;
++
++	vtbuf_copy(&vw->vw_buf, r, p);
++}
++
++static void
++vt_gc_update_cursor(void *arg, const term_pos_t *p)
++{
++	struct vt_window *vw = arg;
+ 
+ 	vtbuf_cursor_position(&vw->vw_buf, p);
+ }
+ 
+ static void
+-vtterm_putchar(struct terminal *tm, const term_pos_t *p, term_char_t c)
++vt_gc_show_cursor(void *arg, bool show)
+ {
+-	struct vt_window *vw = tm->tm_softc;
++	struct vt_window *vw = arg;
+ 
+-	vtbuf_putchar(&vw->vw_buf, p, c);
++	vtbuf_cursor_visibility(&vw->vw_buf, show);
++	vt_resume_flush_timer(vw, 0);
+ }
+ 
+ static void
+-vtterm_fill(struct terminal *tm, const term_rect_t *r, term_char_t c)
++vt_gc_lock(void *arg)
+ {
+-	struct vt_window *vw = tm->tm_softc;
++	struct vt_window *vw = arg;
+ 
+-	vtbuf_fill(&vw->vw_buf, r, c);
++	if (inside_vt_flush && KERNEL_PANICKED())
++		return;
++
++	vtbuf_lock(&vw->vw_buf);
++}
++
++static void
++vt_gc_unlock(void *arg)
++{
++	struct vt_window *vw = arg;
++
++	if (inside_vt_flush && KERNEL_PANICKED())
++		return;
++
++	vtbuf_unlock(&vw->vw_buf);
++	vt_resume_flush_timer(vw, 0);
+ }
+ 
+ static void
+-vtterm_copy(struct terminal *tm, const term_rect_t *r,
++vt_gc_update(void *arg, bool now)
++{
++	struct vt_window *vw = arg;
++	struct vt_device *vd = vw->vw_device;
++
++	if (now || !(vd->vd_flags & VDF_ASYNC)) {
++		vt_flush(vd);
++	} else if (vt_slow_down > 0) {
++		int i, j;
++		for (i = 0; i < vt_slow_down; i++) {
++			for (j = 0; j < 1000; j++)
++				vt_flush(vd);
++		}
++	} else
++		vt_resume_flush_timer(vw, 0);
++}
++
++static const struct gc_ops vt_gc_ops = {
++	.gc_paint_char		= vt_gc_paint_char,
++	.gc_clear_rect		= vt_gc_clear_rect,
++	.gc_copy_rect		= vt_gc_copy_rect,
++	.gc_update_cursor	= vt_gc_update_cursor,
++	.gc_show_cursor		= vt_gc_show_cursor,
++	.gc_lock		= vt_gc_lock,
++	.gc_unlock		= vt_gc_unlock,
++	.gc_update		= vt_gc_update,
++};
++
++static void
++vtterm_cursor(struct terminal *tm __unused, const term_pos_t *p)
++{
++
++	gc_update_cursor(p);
++}
++
++static void
++vtterm_putchar(struct terminal *tm __unused, const term_pos_t *p,
++    term_char_t c)
++{
++
++	gc_paint_char(p, c);
++}
++
++static void
++vtterm_fill(struct terminal *tm __unused, const term_rect_t *r,
++    term_char_t c)
++{
++
++	gc_clear_rect(r, c);
++}
++
++static void
++vtterm_copy(struct terminal *tm __unused, const term_rect_t *r,
+     const term_pos_t *p)
+ {
+-	struct vt_window *vw = tm->tm_softc;
+ 
+-	vtbuf_copy(&vw->vw_buf, r, p);
++	gc_copy_rect(r, p);
+ }
+ 
+ static void
+@@ -1053,8 +1153,7 @@ vtterm_param(struct terminal *tm, int cmd, unsigned int arg)
+ 		arg = (arg == 1) ? 0 : 1;
+ 		/* FALLTHROUGH */
+ 	case TP_SHOWCURSOR:
+-		vtbuf_cursor_visibility(&vw->vw_buf, arg);
+-		vt_resume_flush_timer(vw, 0);
++		gc_show_cursor(arg != 0);
+ 		break;
+ 	case TP_MOUSE:
+ 		vw->vw_mouse_level = arg;
+@@ -1478,26 +1577,17 @@ vt_flush(struct vt_device *vd)
+ }
+ 
+ static void
+-vtterm_pre_input(struct terminal *tm)
++vtterm_pre_input(struct terminal *tm __unused)
+ {
+-	struct vt_window *vw = tm->tm_softc;
+-
+-	if (inside_vt_flush && KERNEL_PANICKED())
+-		return;
+ 
+-	vtbuf_lock(&vw->vw_buf);
++	gc_lock();
+ }
+ 
+ static void
+-vtterm_post_input(struct terminal *tm)
++vtterm_post_input(struct terminal *tm __unused)
+ {
+-	struct vt_window *vw = tm->tm_softc;
+-
+-	if (inside_vt_flush && KERNEL_PANICKED())
+-		return;
+ 
+-	vtbuf_unlock(&vw->vw_buf);
+-	vt_resume_flush_timer(vw, 0);
++	gc_unlock();
+ }
+ 
+ static void
+@@ -1516,16 +1606,9 @@ vtterm_done(struct terminal *tm)
+ 				vd->vd_driver->vd_postswitch(vd);
+ 		}
+ 		vd->vd_flags &= ~VDF_SPLASH;
+-		vt_flush(vd);
+-	} else if (vt_slow_down > 0) {
+-		int i, j;
+-		for (i = 0; i < vt_slow_down; i++) {
+-			for (j = 0; j < 1000; j++)
+-				vt_flush(vd);
+-		}
+-	} else if (!(vd->vd_flags & VDF_ASYNC)) {
+-		vt_flush(vd);
+-	}
++		gc_update(true);
++	} else
++		gc_update(false);
+ }
+ 
+ #ifdef DEV_SPLASH
+@@ -1730,6 +1813,9 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
+ 		/* Initialization already done. */
+ 		return;
+ 
++	/* NextBSD (#1076): vt(4) renders the console's text (gc_ops). */
++	gc_set_ops(&vt_gc_ops, vw);
++
+ 	SET_FOREACH(vtdlist, vt_drv_set) {
+ 		vtd = *vtdlist;
+ 		if (vtd->vd_probe == NULL)

@@ -131,3 +131,4 @@
 0156-NextBSD-vt-4-is-the-platform-expert-s-one-text-console.patch
 0157-NextBSD-vt-4-has-no-window-switching.patch
 0158-NextBSD-the-console-draws-when-its-text-changes-not-on-a-timer.patch
+0159-NextBSD-the-console-terminal-changes-text-through-the-video-console-s-gc_ops.patch
