@@ -36,6 +36,7 @@
 #include <sys/bus.h>
 #include <sys/cons.h>
 #include <sys/eventhandler.h>
+#include <machine/atomic.h>
 #include <sys/fbio.h>
 #include <sys/linker.h>
 #include <sys/msgbuf.h>
@@ -429,13 +430,35 @@ pe_console_op_handler(void *arg __unused, struct fb_info *fb, int op)
 	PE_initialize_console_fb(fb, op);
 }
 
+/*
+ * xnu's IOFramebuffer open/close (nextbsd/nextbsd#1073): a display server
+ * owns the screen from its first DRM master until the last master is
+ * dropped (it closed the device or died). The first acquire releases the
+ * console (kPEReleaseScreen: pixels kept, text off), the last drop
+ * re-acquires it (kPEAcquireScreen: text back). On text boots too: no VT
+ * mode decides who draws. Counted across devices; drm_set_master() and
+ * drm_drop_master() pair up per device.
+ */
+static u_int pe_drm_masters;
+
 static void
 pe_drm_master_handler(void *arg __unused, device_t dev __unused,
     int acquired)
 {
-	if (pe_boot_display != GRAPHICS_MODE || !acquired)
+	u_int n;
+
+	if (acquired) {
+		if (atomic_fetchadd_int(&pe_drm_masters, 1) == 0)
+			PE_initialize_console(NULL, kPEReleaseScreen);
 		return;
-	PE_initialize_console(NULL, kPEReleaseScreen);
+	}
+	do {
+		n = atomic_load_int(&pe_drm_masters);
+		if (n == 0)
+			return;
+	} while (!atomic_cmpset_int(&pe_drm_masters, n, n - 1));
+	if (n == 1)
+		PE_initialize_console(NULL, kPEAcquireScreen);
 }
 
 static void
