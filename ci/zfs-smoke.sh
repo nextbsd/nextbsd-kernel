@@ -3,15 +3,16 @@
 # zfs-smoke.sh -- the on-image ZFS check the kernel smoke tests run.
 #
 # Baked into the PR image as /usr/tests/nextbsd-kernel/zfs-smoke.sh (through
-# assemble-image.sh's EXTRA_ROOTFS) and run by the nextbsd-ci harness as the
-# one on-image suite (NB_SUITE), as root. It proves the ZFS compiled into THIS
+# assemble-image.sh's EXTRA_ROOTFS) and run, as root, by ci/kernel-smoke.sh,
+# the one on-image suite (NB_SUITE) of the nextbsd-ci harness. It proves the ZFS compiled into THIS
 # kernel works with the world's /sbin/zfs and /sbin/zpool: a file-backed pool
 # is created, a dataset is written, mounted, snapshotted, exported, imported
 # again, scrubbed and exported. No disk is touched; the pool lives in a sparse
 # file under /var/tmp, which the throwaway CI image discards.
 #
 # Protocol (nextbsd-ci manifest/README.md): one MARKER-OK / MARKER-FAIL line
-# per check, then `NEXTBSD-TEST-SUMMARY ok=<n> fail=<n> skip=<n>', exit <fail>.
+# per check, then `NEXTBSD-TEST-SUMMARY ok=<n> fail=<n> skip=<n>', exit <fail>
+# (`smoke-part ok=...' instead under kernel-smoke.sh, which adds them up).
 # The workflow's generated overlay lists the ZFS-* markers as must-pass.
 #
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
@@ -100,5 +101,10 @@ else
 fi
 
 info "ARC after: size=$(sysctl -n kstat.zfs.misc.arcstats.size 2>/dev/null)"
-printf 'NEXTBSD-TEST-SUMMARY ok=%d fail=%d skip=%d\n' "$ok" "$fail" "$skip"
+# Under ci/kernel-smoke.sh the wrapper prints the one summary line.
+if [ -n "${NB_SMOKE_PART:-}" ]; then
+	printf 'smoke-part ok=%d fail=%d skip=%d\n' "$ok" "$fail" "$skip"
+else
+	printf 'NEXTBSD-TEST-SUMMARY ok=%d fail=%d skip=%d\n' "$ok" "$fail" "$skip"
+fi
 exit "$fail"

@@ -474,11 +474,14 @@ jobs:
           mkdir -p "$WORK/seed"
           tar -C "$WORK/seed" --strip-components=1 -xzf /tmp/overlays.tar.gz
           export SEED_ROOTFS="$WORK/seed/rootfs"
-          # The on-image ZFS check the smoke test runs (ci/zfs-smoke.sh),
-          # through the shared assembly's EXTRA_ROOTFS hook.
+          # The on-image checks the smoke test runs (ci/kernel-smoke.sh runs
+          # ci/zfs-smoke.sh and ci/iofb-smoke.sh), through the shared
+          # assembly's EXTRA_ROOTFS hook.
           mkdir -p "$WORK/extra/usr/tests/nextbsd-kernel"
-          install -m 0755 "$GITHUB_WORKSPACE/ci/zfs-smoke.sh" \
-            "$WORK/extra/usr/tests/nextbsd-kernel/zfs-smoke.sh"
+          for t in kernel-smoke.sh zfs-smoke.sh iofb-smoke.sh; do
+            install -m 0755 "$GITHUB_WORKSPACE/ci/$t" \
+              "$WORK/extra/usr/tests/nextbsd-kernel/$t"
+          done
           export EXTRA_ROOTFS="$WORK/extra"
           # The SHARED assembly (nextbsd-ci, pinned above) replaces this repo's
           # vendored ci/ copy (nextbsd#376): one recipe for every consumer.
@@ -549,7 +552,7 @@ jobs:
           ref: v0.3.9
           path: nextbsd-ci
 
-      # ci/zfs-smoke.sh and ci/smoke-overlay.sh, from this PR's commit.
+      # ci/kernel-smoke.sh, its parts and ci/smoke-overlay.sh, from this PR's commit.
       - name: Checkout nextbsd-kernel (smoke-test scripts)
         uses: actions/checkout@v4
         with:
@@ -558,13 +561,15 @@ jobs:
 
       # A KERNEL smoke-test gates on "does THIS kernel boot" (reached login), NOT
       # on the flaky post-login userland markers (#369; userland's own CI runs
-      # them non-gating for the same reason), plus the one thing only a booted
-      # kernel can show: that the ZFS compiled into it works. The harness boots
-      # -> logs in -> runs ONE on-image suite, /usr/tests/nextbsd-kernel/
-      # zfs-smoke.sh (ci/zfs-smoke.sh, baked in by the assembly step's
-      # EXTRA_ROOTFS): a file-backed pool, a dataset, export/import, a scrub
+      # them non-gating for the same reason), plus what only a booted kernel
+      # can show: that the ZFS compiled into it works, and its IOFramebuffer
+      # family (#1066). The harness boots -> logs in -> runs ONE on-image
+      # suite, /usr/tests/nextbsd-kernel/kernel-smoke.sh (ci/kernel-smoke.sh,
+      # baked in by the assembly step's EXTRA_ROOTFS), which runs
+      # zfs-smoke.sh (a file-backed pool, a dataset, export/import, a scrub)
+      # and iofb-smoke.sh (the self-test, IOBootFramebuffer in ioreg)
       # -> confirms a clean end-state -> powers off. ci/smoke-overlay.sh makes
-      # its ZFS-* markers the only must-pass ones (the userland suites' markers
+      # their ZFS-* and IOFB-* markers the only must-pass ones (the userland suites' markers
       # become warn: this image does not run them). The harness writes its
       # transcript to boot-test.log.
       - name: Boot test (this kernel, self-assembled image)
@@ -572,7 +577,7 @@ jobs:
         continue-on-error: true
         env:
           ARCH: amd64
-          NB_SUITE: /usr/tests/nextbsd-kernel/zfs-smoke.sh
+          NB_SUITE: /usr/tests/nextbsd-kernel/kernel-smoke.sh
         run: |
           set +e
           sh kernel-src/ci/smoke-overlay.sh nextbsd-ci "$PWD/smoke-overlay.tsv" || exit 1
@@ -580,22 +585,22 @@ jobs:
           rc=$?
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           exit $rc
-      - name: ZFS runtime check (zfs-smoke.sh transcript)
+      - name: ZFS and IOFramebuffer runtime checks (kernel-smoke.sh transcript)
         if: always()
-        run: grep -aE 'zfs-smoke:|ZFS-[A-Z-]+-(OK|FAIL)|NEXTBSD-TEST-SUMMARY' boot-test.log | tr -d '\r' || echo "no zfs-smoke output in boot-test.log"
+        run: grep -aE 'kernel-smoke:|zfs-smoke:|iofb-smoke:|(ZFS|IOFB)-[A-Z-]+-(OK|FAIL|SKIP)|NEXTBSD-TEST-SUMMARY' boot-test.log | tr -d '\r' || echo "no kernel-smoke output in boot-test.log"
 
       # Gate on the harness exit class, not a hand-rolled serial grep. The harness's
       # own login detection (login.exp.inc) reaches the same "this kernel booted to
       # a console session" conclusion the old grep did, and it also catches the #428
       # class the grep could not (a login that holds for a moment, then the system
-      # resets: end-state lost, exit 2). The only suite is zfs-smoke.sh, so a
+      # resets: end-state lost, exit 2). The only suite is kernel-smoke.sh, so a
       # non-zero rc is a real kernel regression (panic / never-reached-login /
-      # lost end-state / a ZFS-* failure), not a flaky post-login userland marker.
+      # lost end-state / a ZFS-* or IOFB-* failure), not a flaky post-login userland marker.
       - name: Gate — kernel booted clean (harness exit class)
         if: always() && steps.boottest.outputs.rc != '0'
         run: |
-          echo "BOOT-GATE-FAIL: this kernel did not boot clean, or its ZFS check failed (harness rc=${{ steps.boottest.outputs.rc }})." >&2
-          echo "  rc 2 = never reached login / suite hung / end-state lost; rc 1 = a kernel panic or a ZFS-* marker failed." >&2
+          echo "BOOT-GATE-FAIL: this kernel did not boot clean, or its ZFS or IOFramebuffer check failed (harness rc=${{ steps.boottest.outputs.rc }})." >&2
+          echo "  rc 2 = never reached login / suite hung / end-state lost; rc 1 = a kernel panic or a ZFS-* or IOFB-* marker failed." >&2
           echo "  See the uploaded serial transcript (boot-test.log)." >&2
           exit 1
 
@@ -609,11 +614,11 @@ jobs:
 
   # arm64 counterpart of the job above. Same contract: boot the disk.img the
   # build job self-assembled from THIS kernel, gate on reaching the getty login
-  # prompt and on the ZFS suite (zfs-smoke.sh), never gate `publish`.
+  # prompt and on kernel-smoke.sh (ZFS, IOFramebuffer), never gate `publish`.
   #
   # On the shared nextbsd-ci harness @v0.3.6 (pinned tag) like the amd64 sibling
   # above -- the T4 lockstep now covers BOTH arches. The harness boots -> logs
-  # in -> runs zfs-smoke.sh -> confirms a clean end-state -> powers off, and
+  # in -> runs kernel-smoke.sh -> confirms a clean end-state -> powers off, and
   # the gate is the harness exit class. The
   # shared harness's login detection probes for a shell (NB-SHELL-READY), which
   # fixes the old self-contained expect's autologin->shell 30-min hang.
@@ -663,14 +668,15 @@ jobs:
           path: kernel-src
           sparse-checkout: ci
 
-      # Same suite as amd64: zfs-smoke.sh, with the ZFS-* markers the only
-      # must-pass ones (ci/smoke-overlay.sh).
+      # Same suite as amd64: kernel-smoke.sh, with the ZFS-* and IOFB-*
+      # markers the only must-pass ones (ci/smoke-overlay.sh), except
+      # IOFB-BOOT, which is warn on arm64: no linear console framebuffer).
       - name: Boot test (this kernel, self-assembled arm64 image)
         id: boottest
         continue-on-error: true
         env:
           ARCH: arm64
-          NB_SUITE: /usr/tests/nextbsd-kernel/zfs-smoke.sh
+          NB_SUITE: /usr/tests/nextbsd-kernel/kernel-smoke.sh
         run: |
           set +e
           sh kernel-src/ci/smoke-overlay.sh nextbsd-ci "$PWD/smoke-overlay.tsv" || exit 1
@@ -679,9 +685,9 @@ jobs:
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           exit $rc
 
-      - name: ZFS runtime check (zfs-smoke.sh transcript)
+      - name: ZFS and IOFramebuffer runtime checks (kernel-smoke.sh transcript)
         if: always()
-        run: grep -aE 'zfs-smoke:|ZFS-[A-Z-]+-(OK|FAIL)|NEXTBSD-TEST-SUMMARY' boot-test.log | tr -d '\r' || echo "no zfs-smoke output in boot-test.log"
+        run: grep -aE 'kernel-smoke:|zfs-smoke:|iofb-smoke:|(ZFS|IOFB)-[A-Z-]+-(OK|FAIL|SKIP)|NEXTBSD-TEST-SUMMARY' boot-test.log | tr -d '\r' || echo "no kernel-smoke output in boot-test.log"
 
       # Gate on the harness exit class (same as the amd64 sibling): exit 0 =
       # reached login + clean end-state; exit 2 = never booted to login (the
@@ -690,8 +696,8 @@ jobs:
       - name: Gate — kernel booted clean (harness exit class)
         if: always() && steps.boottest.outputs.rc != '0'
         run: |
-          echo "BOOT-GATE-FAIL: this arm64 kernel did not boot clean, or its ZFS check failed (harness rc=${{ steps.boottest.outputs.rc }})." >&2
-          echo "  rc 2 = never reached login / suite hung / end-state lost; rc 1 = a kernel panic or a ZFS-* marker failed." >&2
+          echo "BOOT-GATE-FAIL: this arm64 kernel did not boot clean, or its ZFS or IOFramebuffer check failed (harness rc=${{ steps.boottest.outputs.rc }})." >&2
+          echo "  rc 2 = never reached login / suite hung / end-state lost; rc 1 = a kernel panic or a ZFS-* or IOFB-* marker failed." >&2
           echo "  See the uploaded serial transcript (boot-test.log)." >&2
           exit 1
 
