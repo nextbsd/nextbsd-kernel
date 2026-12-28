@@ -106,6 +106,76 @@
 #include <dev/iokit/video_console.h>
 #include <dev/iokit/bootsplash_data.h>
 
+/*
+ * gc_ops (E93, nextbsd/nextbsd#1076): the console's text renderer, see
+ * <dev/iokit/video_console.h>. Set once, by vt(4), before the first console
+ * output, and never cleared, so the calls read it without a lock.
+ */
+static const struct gc_ops *gc_ops_cur;
+static void *gc_softc;
+
+void
+gc_set_ops(const struct gc_ops *ops, void *softc)
+{
+	gc_softc = softc;
+	atomic_store_rel_ptr((volatile uintptr_t *)&gc_ops_cur,
+	    (uintptr_t)ops);
+}
+
+#define	GC_CALL(op, ...)	do {					\
+	const struct gc_ops *_o = gc_ops_cur;				\
+	if (_o != NULL && _o->op != NULL)				\
+		_o->op(gc_softc, ## __VA_ARGS__);			\
+} while (0)
+
+void
+gc_paint_char(const term_pos_t *p, term_char_t c)
+{
+	GC_CALL(gc_paint_char, p, c);
+}
+
+void
+gc_clear_rect(const term_rect_t *r, term_char_t c)
+{
+	GC_CALL(gc_clear_rect, r, c);
+}
+
+void
+gc_copy_rect(const term_rect_t *r, const term_pos_t *p)
+{
+	GC_CALL(gc_copy_rect, r, p);
+}
+
+void
+gc_update_cursor(const term_pos_t *p)
+{
+	GC_CALL(gc_update_cursor, p);
+}
+
+void
+gc_show_cursor(bool show)
+{
+	GC_CALL(gc_show_cursor, show);
+}
+
+void
+gc_lock(void)
+{
+	GC_CALL(gc_lock);
+}
+
+void
+gc_unlock(void)
+{
+	GC_CALL(gc_unlock);
+}
+
+void
+gc_update(bool now)
+{
+	GC_CALL(gc_update, now);
+}
+
 static struct mtx vc_progress_lock;
 static bool vc_lock_inited;
 
