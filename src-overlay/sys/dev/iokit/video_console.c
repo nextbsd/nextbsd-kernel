@@ -33,16 +33,22 @@
  *   kPETextScreen             stop the spinner, text on; vt(4) redraws the
  *                             whole screen (PE_console_text_generation())
  *   kPEReleaseScreen          a display server owns the screen: stop the
- *                             spinner and paint its square with the
- *                             background (xnu's save-under), keep the rest,
+ *                             spinner and keep every pixel, as xnu does;
  *                             text stays off. Ignored once text owns the
- *                             screen.
- *   kPEBaseAddressChange      swap the framebuffer under the spinner's lock;
- *                             never clear. Unlike xnu, the geometry is taken
- *                             from the new record too: a NextBSD fbdev
- *                             buffer need not match the firmware mode.
+ *                             screen. A released spinner never restarts: a
+ *                             later kPEAcquireScreen gives text back but
+ *                             paints nothing (nextbsd/nextbsd#1065).
+ *   kPEBaseAddressChange      swap the framebuffer under the spinner's lock
+ *                             and keep the geometry, as xnu does; never
+ *                             clear. A record of another size or pixel
+ *                             format is not adopted yet: the console
+ *                             forgets the old one and takes the new one at
+ *                             the kPEEnableScreen that closes the
+ *                             Disable/Enable pair, which is how a new
+ *                             geometry arrives.
  *   kPERefreshBootGraphics    repaint background, logo and, once it is
- *                             turning, the spinner frame
+ *                             turning, the spinner frame, every time; the
+ *                             sender asks only when the pixels may differ
  *
  * Splash. Background, the NextBSD cube and the spinner, laid out as
  * <sys/nbsd_boot_video.h> specifies, so it is pixel-identical to what the
@@ -132,6 +138,7 @@ static bool vc_progress_enable;
  */
 static bool vc_spinning;
 static bool vc_released;
+static struct fb_info *vc_pending_fb;	/* new geometry, adopted at Enable */
 static u_int vc_progress_step;
 static volatile int vc_text_disabled;
 static volatile int vc_panicked;
@@ -435,6 +442,8 @@ vc_forget_fb(struct fb_info *fb)
 	VC_LOCK();
 	if (vc_fb == fb)
 		vc_fb = NULL;
+	if (vc_pending_fb == fb)
+		vc_pending_fb = NULL;
 	if (vc_flush_fb == fb) {
 		vc_flush_fb = NULL;
 		vc_flush = NULL;
@@ -489,45 +498,6 @@ vc_progress_task(void *arg __unused)
 	}
 	if (again)
 		vc_progress_arm();
-}
-
-/*
- * Paint the spinner square with the background, xnu restoring its
- * save-under when the spinner stops for kPEReleaseScreen: the display
- * server gets the background and the cube, never a frozen spinner frame.
- */
-static void
-vc_progress_erase(void)
-{
-	struct fb_info *fb;
-	pe_fb_flush_t *flush;
-	struct vc_geom g;
-	u_int x, y;
-
-	fb = NULL;
-	flush = NULL;
-	bzero(&g, sizeof(g));
-	VC_LOCK();
-	if (vc_fb != NULL && !vc_panicked &&
-	    (vc_fb->fb_flags & FB_FLAG_NOWRITE) == 0 &&
-	    vc_geom_cur.sx + vc_geom_cur.sd <= (u_int)vc_fb->fb_width &&
-	    vc_geom_cur.sy + vc_geom_cur.sd <= (u_int)vc_fb->fb_height) {
-		fb = vc_fb;
-		g = vc_geom_cur;
-		for (y = 0; y < g.sd; y++)
-			for (x = 0; x < g.sd; x++)
-				vc_put(fb, &vc_fmt_cur, g.sx + x, g.sy + y,
-				    vc_lut[0]);
-		if (vc_flush_fb == fb && vc_flush != NULL) {
-			flush = vc_flush;
-			atomic_add_int(&vc_flush_busy, 1);
-		}
-	}
-	VC_UNLOCK();
-	if (flush != NULL) {
-		flush(fb, g.sx, g.sy, g.sd, g.sd);
-		atomic_subtract_rel_int(&vc_flush_busy, 1);
-	}
 }
 
 /* Start or stop the spinner (xnu's vc_progress_set()); no delay here. */
@@ -631,6 +601,7 @@ vc_set_fb(struct fb_info *fb)
 	}
 	VC_LOCK();
 	vc_fb = fb;
+	vc_pending_fb = NULL;
 	if (fb != NULL) {
 		vc_fmt_cur = f;
 		vc_geom_cur = g;
@@ -639,11 +610,59 @@ vc_set_fb(struct fb_info *fb)
 	VC_UNLOCK();
 }
 
+/*
+ * kPEBaseAddressChange: the console moved to `fb'. xnu keeps the geometry
+ * and swaps only the base, so only a record of the same size and pixel
+ * format is taken; the stride may differ, every draw reads it from the
+ * record. Another geometry is not drawn into: the old record is forgotten
+ * (its driver may be about to free it) and `fb' waits in vc_pending_fb for
+ * the kPEEnableScreen closing the Disable/Enable pair, which adopts it
+ * whether or not it names a framebuffer (vt(4)'s does not). With no record
+ * yet, `fb' is adopted as it is.
+ */
+static void
+vc_move_fb(struct fb_info *fb)
+{
+	struct fb_info *old;
+	struct vc_fmt f;
+	bool same;
+
+	if (vc_fmt_from_fb(fb, &f) != 0) {
+		VC_LOCK();
+		old = vc_fb;
+		VC_UNLOCK();
+		if (old != NULL)
+			vc_forget_fb(old);
+		return;
+	}
+	VC_LOCK();
+	old = vc_fb;
+	same = old != NULL && old->fb_width == fb->fb_width &&
+	    old->fb_height == fb->fb_height &&
+	    memcmp(&f, &vc_fmt_cur, sizeof(f)) == 0;
+	if (same)
+		vc_fb = fb;
+	VC_UNLOCK();
+	if (old == NULL) {
+		vc_set_fb(fb);
+		return;
+	}
+	if (same)
+		return;
+	vc_forget_fb(old);
+	VC_LOCK();
+	vc_pending_fb = fb;
+	VC_UNLOCK();
+}
+
 void
 vc_console_fb(struct fb_info *fb, int op)
 {
 	switch (op) {
 	case kPEBaseAddressChange:
+		if (fb != NULL)
+			vc_move_fb(fb);
+		break;
 	case kPEEnableScreen:
 		if (fb != NULL)
 			vc_set_fb(fb);
@@ -693,6 +712,7 @@ PE_set_console_flush(struct fb_info *fb, pe_fb_flush_t *flush)
 void
 initialize_screen(PE_Video *info, unsigned int op)
 {
+	struct fb_info *pending;
 	bool graphics_now;
 
 	vc_lock_init();
@@ -720,6 +740,9 @@ initialize_screen(PE_Video *info, unsigned int op)
 	case kPEAcquireScreen:
 		if (gc_acquired)
 			break;
+		/* A released spinner never restarts (#1065). */
+		if (vc_released)
+			graphics_now = false;
 		if (graphics_now) {
 			/* Text off before the paint: vt(4) must not race it. */
 			gc_enable(false);
@@ -737,6 +760,12 @@ initialize_screen(PE_Video *info, unsigned int op)
 		break;
 
 	case kPEEnableScreen:
+		/* A new geometry from kPEBaseAddressChange lands now. */
+		VC_LOCK();
+		pending = vc_pending_fb;
+		VC_UNLOCK();
+		if (pending != NULL)
+			vc_set_fb(pending);
 		if (gc_acquired)
 			gc_pause(false);
 		break;
@@ -779,8 +808,7 @@ initialize_screen(PE_Video *info, unsigned int op)
 		gc_enable(false);
 		vc_progress_set(false, 0);
 		gc_pause_reset();
-		/* xnu restores the save-under: the spinner goes, the rest stays. */
-		vc_progress_erase();
+		/* xnu keeps every pixel: the display server paints over them. */
 		break;
 
 	case kPERefreshBootGraphics:

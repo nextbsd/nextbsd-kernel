@@ -225,16 +225,24 @@ void	PE_panic_console(void);
  *                                 mapping before this returns. fb may be NULL.
  *     kPEEnableScreen (6)         writes are safe again; resume. fb, when not
  *                                 NULL, becomes the console framebuffer.
- *     kPEBaseAddressChange (8)    the console moved to fb (a new fbdev
- *                                 buffer, same or new geometry): swap the
- *                                 record under the spinner's lock, never clear.
+ *     kPEBaseAddressChange (8)    the console moved to fb: swap the base
+ *                                 under the spinner's lock and keep the
+ *                                 geometry, as xnu does; never clear. A new
+ *                                 size or pixel format is a full
+ *                                 kPEDisableScreen/kPEEnableScreen(fb): this
+ *                                 op then only drops the old record, and the
+ *                                 Enable adopts fb.
  *     kPERefreshBootGraphics (9)  paint the boot graphics (background, logo,
  *                                 current spinner frame) into fb, or into the
  *                                 console framebuffer when fb is NULL, e.g. to
  *                                 pre-fill a new fbdev buffer before its first
- *                                 scanout. Does not change the record.
+ *                                 scanout. Always repaints, even into the
+ *                                 buffer already on screen. Does not change
+ *                                 the record.
  *     kPEReleaseScreen (5)        a client owns the screen now: stop the
- *                                 spinner, keep the pixels. fb may be NULL.
+ *                                 spinner and keep every pixel, including the
+ *                                 spinner's last frame. fb may be NULL. A
+ *                                 released spinner never restarts.
  *   Any other op is ignored. The handler takes only a spin mutex and never
  *   sleeps, so it may be invoked with sleep mutexes or sx locks held (DRM
  *   modeset locks, the console lock), but not with a spin lock held or from
