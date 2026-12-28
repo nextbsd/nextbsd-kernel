@@ -87,7 +87,6 @@
 0095-NextBSD-vt-4-yields-the-screen-to-the-boot-splash.patch
 0096-NextBSD-drop-to-text-for-boot-prompts-and-fatal-trap.patch
 0097-NextBSD-drop-uprintf-output-to-the-console-tty-while.patch
-0098-NextBSD-vt-4-moves-the-boot-splash-to-a-new-backend-.patch
 0099-NextBSD-virtio_gpu-starts-as-the-boot-splash-and-flu.patch
 0100-NextBSD-the-boot-splash-ends-at-getty-s-TIOCSCTTY-or.patch
 0101-NextBSD-bcm2835_fbd-hands-the-Pi-s-firmware-framebuf.patch
@@ -133,3 +132,4 @@
 0152-NextBSD-virtio_gpu-keeps-the-boot-mode-on-a-graphics-boot.patch
 0153-NextBSD-vt-4-follows-the-display-server-s-DRM-master-not-a-VT-mode.patch
 0154-NextBSD-vt-4-is-one-console-with-no-VT-mode-or-switching-ioctls.patch
+0155-NextBSD-framebuffer-drivers-report-their-framebuffers-to-the-platform-expert.patch

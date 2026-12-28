@@ -21,15 +21,17 @@
  *   kPEGraphicsMode/TextMode  boot mode (PE_init_console(), at cninit)
  *   kPEAcquireScreen          graphics boot: paint the whole splash from the
  *                             kernel's own copy, start the spinner with no
- *                             delay, text off. vt_fb_init() sends it for the
- *                             boot framebuffer (PE_boot_console_fb()), in
- *                             place of its blank: the first kernel paint is
- *                             the splash, never a black screen.
+ *                             delay, text off. The boot framebuffer's driver
+ *                             sends it (PE_boot_console_fb()) before vt(4)
+ *                             sees the framebuffer, and vt(4) does not
+ *                             clear it: the first kernel paint is the
+ *                             splash, never a black screen (#1067).
  *   kPEDisableScreen/Enable   pause/resume the spinner around a framebuffer
  *                             change; the screen stays owned. They nest.
  *                             Disable with a framebuffer also forgets it
  *                             (and its flush) if it is the console's, so
- *                             its driver may free it (vt_deallocate()).
+ *                             its driver may free it
+ *                             (PE_console_fb_departing()).
  *   kPETextScreen             stop the spinner, text on; vt(4) redraws the
  *                             whole screen (PE_console_text_generation())
  *   kPEReleaseScreen          a display server owns the screen: stop the
@@ -444,8 +446,8 @@ vc_paint_boot_graphics(struct fb_info *fb)
 }
 
 /*
- * kPEDisableScreen for a framebuffer that is going away (vt_deallocate(),
- * a driver detaching): forget it, and its flush, before the op returns, and
+ * kPEDisableScreen for a framebuffer that is going away (a driver
+ * detaching, PE_console_fb_departing()): forget it, and its flush, before the op returns, and
  * wait out a flush already in flight, so the driver may free it next. The
  * patch 0058 race, for the spinner. Takes only the spinner's lock; never
  * sleeps.
@@ -562,8 +564,8 @@ gc_enable(bool text)
 
 /*
  * xnu's gc_pause(): the spinner around a framebuffer change. NextBSD nests
- * it: vt(4) brackets every backend switch and a DRM driver may bracket its
- * own freeze around that, so only the outermost Disable saves the spinner's
+ * it: a framebuffer driver brackets its console move and a DRM driver may
+ * bracket its own freeze around that, so only the outermost Disable saves the spinner's
  * state and only the matching Enable restores it. An Enable with no Disable
  * outstanding does nothing.
  */
@@ -631,8 +633,8 @@ vc_set_fb(struct fb_info *fb)
  * record. Another geometry is not drawn into: the old record is forgotten
  * (its driver may be about to free it) and `fb' waits in vc_pending_fb for
  * the kPEEnableScreen closing the Disable/Enable pair, which adopts it
- * whether or not it names a framebuffer (vt(4)'s does not). With no record
- * yet, `fb' is adopted as it is.
+ * whether or not it names a framebuffer (PE_console_fb_arrived()'s does
+ * not). With no record yet, `fb' is adopted as it is.
  */
 static void
 vc_move_fb(struct fb_info *fb)
