@@ -119,7 +119,7 @@ index bfe61a94..f34721d5 100644
  /*
   * Per-device driver routines.
 diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
-index 7b3d0a56..2e516176 100644
+index 6c234266..41b92d2e 100644
 --- a/sys/dev/vt/vt_core.c
 +++ b/sys/dev/vt/vt_core.c
 @@ -71,12 +71,6 @@ static int vtterm_cngrab_noswitch(struct vt_device *, struct vt_window *);
@@ -184,7 +184,7 @@ index 7b3d0a56..2e516176 100644
  }
  
  /*
-@@ -1119,37 +1101,6 @@ static const struct vc_renderer vt_renderer = {
+@@ -1120,37 +1102,6 @@ static const struct vc_renderer vt_renderer = {
  };
  VC_RENDERER(vt_renderer);
  
@@ -222,7 +222,7 @@ index 7b3d0a56..2e516176 100644
  static void
  vtterm_param(struct terminal *tm, int cmd, unsigned int arg)
  {
-@@ -1589,20 +1540,6 @@ vt_flush(struct vt_device *vd)
+@@ -1590,20 +1541,6 @@ vt_flush(struct vt_device *vd)
  	return (0);
  }
  
@@ -243,7 +243,7 @@ index 7b3d0a56..2e516176 100644
  static void
  vtterm_done(struct terminal *tm)
  {
-@@ -2258,12 +2195,8 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
+@@ -2259,12 +2196,8 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
  	vw = vd->vd_curwindow;
  	vf = vw->vw_font;
  
@@ -258,7 +258,7 @@ index 7b3d0a56..2e516176 100644
  		return;
  
  	if (vf == NULL)	/* Text mode. */
-@@ -2865,7 +2798,7 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+@@ -2866,7 +2799,7 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
  			mtx_unlock(&Giant);
  		}
  
@@ -267,7 +267,7 @@ index 7b3d0a56..2e516176 100644
  		vi->mk_keylock = vw->vw_kbdstate & LOCK_MASK;
  		/* XXX: other fields! */
  		return (0);
-@@ -2979,56 +2912,32 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+@@ -2980,56 +2913,32 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
  		}
  		mtx_unlock(&Giant);
  		return (error);
@@ -336,7 +336,7 @@ index 7b3d0a56..2e516176 100644
  	int register_handlers;
  
  	if (!vty_enabled(VTY_VT))
-@@ -3036,27 +2945,21 @@ vt_upgrade(struct vt_device *vd)
+@@ -3037,27 +2946,21 @@ vt_upgrade(struct vt_device *vd)
  	if (main_vd->vd_driver == NULL)
  		return;
  
@@ -375,7 +375,7 @@ index 7b3d0a56..2e516176 100644
  
  	register_handlers = 0;
  	if (!(vd->vd_flags & VDF_ASYNC)) {
-@@ -3091,22 +2994,17 @@ vt_upgrade(struct vt_device *vd)
+@@ -3092,22 +2995,17 @@ vt_upgrade(struct vt_device *vd)
  static void
  vt_resize(struct vt_device *vd)
  {
