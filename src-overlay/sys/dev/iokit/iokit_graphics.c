@@ -854,11 +854,16 @@ iokit_graphics_message(device_t dev, uint32_t message, uint64_t arg0,
 /* kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag */
 #define	IOKIT_BOOTFB_MODE_FLAGS	0x00000007
 
+/*
+ * The console record, if it describes a framebuffer. Its base may be 0:
+ * a GPU driver's shadow-buffered fbdev (bochs, virtio_gpu) has no
+ * physical scanout address, and the record keeps the geometry.
+ */
 static int
 iokit_bootfb_video(PE_Video *v)
 {
-	if (PE_current_console(v) != 0 || v->v_baseAddr == 0 ||
-	    v->v_width == 0 || v->v_height == 0 || v->v_rowBytes == 0)
+	if (PE_current_console(v) != 0 || v->v_width == 0 ||
+	    v->v_height == 0 || v->v_rowBytes == 0 || v->v_depth == 0)
 		return (ENXIO);
 	return (0);
 }
@@ -913,6 +918,8 @@ iokit_bootfb_aperture(void *sc __unused, uint64_t *base, uint64_t *len)
 
 	if ((error = iokit_bootfb_video(&v)) != 0)
 		return (error);
+	if (v.v_baseAddr == 0)
+		return (ENXIO);
 	*base = v.v_baseAddr;
 	*len = v.v_length != 0 ? v.v_length :
 	    (uint64_t)v.v_rowBytes * v.v_height;
@@ -923,10 +930,13 @@ static int
 iokit_bootfb_modes(void *sc, struct iofb_mode *modes, u_int max,
     u_int *count)
 {
+	struct iofb_mode mode;
 	int error;
 
-	if (max > 0 && (error = iokit_bootfb_current_mode(sc, modes)) != 0)
+	if ((error = iokit_bootfb_current_mode(sc, &mode)) != 0)
 		return (error);
+	if (max > 0)
+		modes[0] = mode;
 	*count = 1;
 	return (0);
 }
@@ -1005,6 +1015,40 @@ iokit_sysctl_bootfb(SYSCTL_HANDLER_ARGS)
 SYSCTL_PROC(_hw_iokit_framebuffer, OID_AUTO, boot,
     CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, iokit_sysctl_bootfb,
     "QU", "Registry id of IOBootFramebuffer, 0 if there is none");
+
+/*
+ * Test affordance, like IOREGIOCTESTEVENT: writing an IOFramebuffer's
+ * registry id counts one connect change on it, exactly as the hotplug
+ * path does, so a userland test can follow the kIOMessageServiceIsSuspended
+ * and IOREGIOCACK round trip on a machine whose display never changes.
+ * Root only.
+ */
+static int
+iokit_sysctl_test_cc(SYSCTL_HANDLER_ARGS)
+{
+	struct iofb *fe;
+	uint64_t id;
+	int error;
+
+	id = 0;
+	error = sysctl_handle_64(oidp, &id, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	sx_slock(&iokit_graphics_lock);
+	fe = iokit_fb_find_id_locked(id);
+	if (fe != NULL) {
+		mtx_lock(&fe->cc_mtx);
+		fe->cc.count++;
+		mtx_unlock(&fe->cc_mtx);
+		taskqueue_enqueue(taskqueue_thread, &fe->cc_task);
+	}
+	sx_sunlock(&iokit_graphics_lock);
+	return (fe != NULL ? 0 : ENOENT);
+}
+SYSCTL_PROC(_hw_iokit_framebuffer, OID_AUTO, test_connect_change,
+    CTLTYPE_U64 | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, iokit_sysctl_test_cc,
+    "QU", "Write an IOFramebuffer's registry id to count a connect change "
+    "on it (test)");
 
 /*
  * Self-test. The counter is driven directly with made-up client handles;
