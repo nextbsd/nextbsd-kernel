@@ -835,7 +835,15 @@ SYSINIT(vc_progress, SI_SUB_SOFTINTR, SI_ORDER_ANY, vc_progress_init, NULL);
 
 /* ----------------------------------------------------- state machine ---- */
 
-/* xnu's gc_enable(): text console on or off. */
+/*
+ * xnu's gc_enable(): text console on or off. Turning it on redraws the
+ * whole text screen from the renderer's text (gc_buffer), as xnu's
+ * gc_enable(TRUE) does: nothing else may change the text just then (a
+ * display server giving the screen back, getty taking it), so without this
+ * the screen would stay as the server left it until the next output
+ * (E93, nextbsd/nextbsd#1076). The renderer sees the new generation and
+ * redraws everything (PE_console_text_generation()).
+ */
 static void
 gc_enable(bool text)
 {
@@ -843,6 +851,7 @@ gc_enable(bool text)
 		if (vc_text_disabled) {
 			vc_text_disabled = 0;
 			atomic_add_int(&vc_text_gen, 1);
+			gc_update(false);
 		}
 	} else
 		vc_text_disabled = 1;
