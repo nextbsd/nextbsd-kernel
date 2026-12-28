@@ -1,0 +1,685 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Sun, 27 Dec 2026 20:44:42 -0600
+Subject: [PATCH] NextBSD: vt(4) is the platform expert's one text console
+
+nextbsd/nextbsd#1076, stage 2. xnu has one console and no virtual
+terminals. The platform expert owns the screen, and the text console draws
+only when the platform expert gives it the screen. NextBSD's vt(4)
+reached that shape one patch at a time, so the series carried VT-mode
+paths that no longer run. This patch is everything vt(4) still needs as
+the platform expert's text console, in one place. It replaces patches
+0095, 0100, 0123, 0153 and 0154.
+
+Kept, because it still runs:
+- vt_flush() draws nothing while graphics own the screen
+  (PE_graphics_console_active()), and redraws the whole screen once when
+  they hand it back (PE_console_text_generation()). The stock boot -m
+  splash stays off meanwhile. (0095)
+- vt_fb_init() clears a framebuffer only when graphics don't own the
+  screen. The framebuffer driver has already reported it to the platform
+  expert (patch 0155). (0095, 0155)
+- getty taking the console window as its controlling terminal
+  (TIOCSCTTY, via the pe_tty_ctty eventhandler in ttydev_ioctl()) ends the
+  splash with kPETextScreen on a fresh window, with the cursor shown.
+  (0100, 0123)
+- When the last DRM master goes on a graphics boot and no text console
+  has had the screen, the window starts afresh, black and with no cursor,
+  so the boot picture behind it is never seen. The keyboard does nothing
+  on the console while a display server owns the screen. (0123, 0153)
+- One window (VT_NWINDOWS, with vd_windows[] kept at VT_MAXWINDOWS slots
+  so drm-kmod's view of struct vt_device keeps its layout). The VT mode,
+  switching and I/O-privilege ioctls return ENOTTY. KDGETMODE always
+  reports KD_TEXT. (0154)
+
+Dropped, because it can no longer run:
+- The KDSETMODE hooks (0100's vt_pe_kdsetmode, with 0123's and 0153's
+  changes to it). KDSETMODE returns ENOTTY, so KD_GRAPHICS/KD_TEXT never
+  reach the console. A display server takes and returns the screen only
+  through its DRM master.
+- The bodies of the ioctls that now return ENOTTY (KDSETMODE, KDENABIO,
+  KDDISABIO, VT_ACTIVATE, VT_WAITACTIVE, VT_SETMODE, VT_RELDISP,
+  VT_LOCKSWITCH, VT_OPENQRY), plus finish_vt_rel()/finish_vt_acq(), which
+  only VT_SETMODE and VT_RELDISP called.
+- 0100's changes to vtterm_opened() and vtterm_cngetc(). They kept the
+  stock splash (VDF_SPLASH) up on a graphics boot, but that splash needs
+  boot -m (RB_MUTE), which NextBSD never sets, and it is never drawn while
+  graphics own the screen. Those two functions are stock again.
+
+Patch 0058 (vt(4) drops to no backend when nothing is left to downgrade
+to) stays: virtio_gpu still detaches its only backend when it hands the
+device to VirtIOGraphics.
+
+Text boots (-v, -s, serial) are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/dev/vt/hw/fb/vt_fb.c |  13 +-
+ sys/dev/vt/vt.h          |   8 +
+ sys/dev/vt/vt_core.c     | 413 +++++++++++++++++++--------------------
+ sys/dev/vt/vt_cpulogos.c |   2 +-
+ sys/kern/tty.c           |   9 +
+ 5 files changed, 232 insertions(+), 213 deletions(-)
+
+diff --git a/sys/dev/vt/hw/fb/vt_fb.c b/sys/dev/vt/hw/fb/vt_fb.c
+index 6130dc4061b4..d7f2fc378bab 100644
+--- a/sys/dev/vt/hw/fb/vt_fb.c
++++ b/sys/dev/vt/hw/fb/vt_fb.c
+@@ -35,6 +35,7 @@
+ #include <sys/fbio.h>
+ #include <sys/kernel.h>
+ #include <sys/endian.h>
++#include <sys/pexpert.h>
+ #include <dev/vt/vt.h>
+ #include <dev/vt/hw/fb/vt_fb.h>
+ #include <dev/vt/colors/vt_termcolors.h>
+@@ -549,8 +550,16 @@ vt_fb_init(struct vt_device *vd)
+ 			bg |= TC_LIGHT;
+ 		c = bg;
+ 	}
+-	/* Clear the screen. */
+-	vd->vd_driver->vd_blank(vd, c);
++	/*
++	 * Clear the screen, unless graphics own it on a NextBSD graphics
++	 * boot. The framebuffer driver reported this framebuffer to the
++	 * platform expert before handing it over (E93, nextbsd/nextbsd#1067):
++	 * the booter's framebuffer already shows the boot splash
++	 * (kPEAcquireScreen), and any later one has had it painted in
++	 * (kPERefreshBootGraphics) before its first scanout.
++	 */
++	if (!PE_graphics_console_active())
++		vd->vd_driver->vd_blank(vd, c);
+ 
+ 	/* Wakeup screen. KMS need this. */
+ 	vt_fb_postswitch(vd);
+diff --git a/sys/dev/vt/vt.h b/sys/dev/vt/vt.h
+index 4abe99e4ab13..bfe61a94bdeb 100644
+--- a/sys/dev/vt/vt.h
++++ b/sys/dev/vt/vt.h
+@@ -64,6 +64,14 @@
+ #endif
+ 
+ #define	VT_CONSWINDOW	0
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1076): one console, no virtual terminals,
++ * as on xnu. Only window 0 (ttyv0) is created. vd_windows[] keeps
++ * VT_MAXWINDOWS slots so struct vt_device has the same layout for kexts
++ * built against it (drm-kmod's drmfb); the others stay NULL, and a switch
++ * to one fails with EINVAL.
++ */
++#define	VT_NWINDOWS	1
+ 
+ #if defined(SC_TWOBUTTON_MOUSE) || defined(VT_TWOBUTTON_MOUSE)
+ #define VT_MOUSE_PASTEBUTTON	MOUSE_BUTTON3DOWN	/* right button */
+diff --git a/sys/dev/vt/vt_core.c b/sys/dev/vt/vt_core.c
+index 1d66b59e7902..db4738c0fd38 100644
+--- a/sys/dev/vt/vt_core.c
++++ b/sys/dev/vt/vt_core.c
+@@ -45,6 +45,7 @@
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/mutex.h>
++#include <sys/pexpert.h>
+ #include <sys/splash.h>
+ #include <sys/power.h>
+ #include <sys/priv.h>
+@@ -187,8 +188,6 @@ extern struct vt_mouse_cursor vt_default_mouse_pointer;
+ 
+ static int signal_vt_rel(struct vt_window *);
+ static int signal_vt_acq(struct vt_window *);
+-static int finish_vt_rel(struct vt_window *, int, int *);
+-static int finish_vt_acq(struct vt_window *);
+ static int vt_window_switch(struct vt_window *);
+ static int vt_late_window_switch(struct vt_window *);
+ static int vt_proc_alive(struct vt_window *);
+@@ -1034,6 +1033,19 @@ vt_kbdevent(keyboard_t *kbd, int event, void *arg)
+ 		return (EINVAL);
+ 	}
+ 
++	/*
++	 * NextBSD (E93, nextbsd/nextbsd#1073): while a display server owns
++	 * the screen, the text console takes no keys (no typing into the
++	 * console behind it, no Ctrl+Alt+Del, no window switch); the server
++	 * reads the keyboard through evdev, which the keyboard driver feeds
++	 * directly. A panic hands the keyboard back with the screen.
++	 */
++	if (PE_display_server_active()) {
++		while (kbdd_read_char(kbd, 0) != NOKEY)
++			;
++		return (0);
++	}
++
+ 	while ((c = kbdd_read_char(kbd, 0)) != NOKEY)
+ 		vt_processkey(kbd, vd, c);
+ 
+@@ -1486,6 +1498,28 @@ vt_draw_decorations(struct vt_device *vd)
+ 		vtterm_draw_cpu_logos(vd);
+ }
+ 
++/*
++ * NextBSD (E19): while the boot splash owns the screen, vt draws nothing.
++ * When graphics hand the screen back to text, redraw all of it once so no
++ * splash pixels remain.  Always false, and no redraw, on a text boot.
++ */
++static u_int vt_pe_text_gen;
++
++static bool
++vt_pe_graphics(struct vt_device *vd)
++{
++	u_int gen;
++
++	if (PE_graphics_console_active())
++		return (true);
++	gen = PE_console_text_generation();
++	if (gen != vt_pe_text_gen) {
++		vt_pe_text_gen = gen;
++		vd->vd_flags |= VDF_INVALID;
++	}
++	return (false);
++}
++
+ static int
+ vt_flush(struct vt_device *vd)
+ {
+@@ -1514,6 +1548,9 @@ vt_flush(struct vt_device *vd)
+ 	if (vd->vd_flags & VDF_SPLASH || vw->vw_flags & VWF_BUSY)
+ 		return (0);
+ 
++	if (vt_pe_graphics(vd))
++		return (0);
++
+ 	vf = vw->vw_font;
+ 	if (((vd->vd_flags & VDF_TEXTMODE) == 0) && (vf == NULL))
+ 		return (0);
+@@ -1703,6 +1740,10 @@ vtterm_splash(struct vt_device *vd)
+ 	if (KERNEL_PANICKED())
+ 		return;
+ 
++	/* NextBSD (E19): the NextBSD boot splash owns the screen. */
++	if (PE_graphics_console_active())
++		return;
++
+ 	if ((vd->vd_flags & VDF_TEXTMODE) != 0 || (boothowto & RB_MUTE) == 0)
+ 		return;
+ 
+@@ -2290,32 +2331,6 @@ signal_vt_acq(struct vt_window *vw)
+ 	return (TRUE);
+ }
+ 
+-static int
+-finish_vt_rel(struct vt_window *vw, int release, int *s)
+-{
+-
+-	if (vw->vw_flags & VWF_SWWAIT_REL) {
+-		vw->vw_flags &= ~VWF_SWWAIT_REL;
+-		if (release) {
+-			taskqueue_drain_timeout(taskqueue_thread, &vw->vw_timeout_task_dead);
+-			(void)vt_late_window_switch(vw->vw_switch_to);
+-		}
+-		return (0);
+-	}
+-	return (EINVAL);
+-}
+-
+-static int
+-finish_vt_acq(struct vt_window *vw)
+-{
+-
+-	if (vw->vw_flags & VWF_SWWAIT_ACQ) {
+-		vw->vw_flags &= ~VWF_SWWAIT_ACQ;
+-		return (0);
+-	}
+-	return (EINVAL);
+-}
+-
+ #ifndef SC_NO_CUTPASTE
+ static void
+ vt_mouse_terminput_button(struct vt_device *vd, int button)
+@@ -2588,6 +2603,141 @@ vtterm_mmap(struct terminal *tm, vm_ooffset_t offset, vm_paddr_t * paddr,
+ 	return (ENXIO);
+ }
+ 
++/*
++ * NextBSD (E19, E93): vt(4) is the platform expert's text console, and
++ * these are the only points where it hands the screen over. There is one
++ * window (nextbsd/nextbsd#1076) and no VT mode: the VT mode and switching
++ * ioctls are gone (ENOTTY), so nothing takes the screen through KDSETMODE.
++ *
++ * A display server takes the screen by becoming DRM master and gives it
++ * back by dropping it (nextbsd/nextbsd#1073): vt_pe_drm_master().
++ *
++ * getty takes the screen when its login_tty() makes the console window its
++ * controlling terminal (TIOCSCTTY): vt_pe_tty_ctty() sends kPETextScreen,
++ * after a fresh start of the window (text written behind the splash
++ * dropped, history cleared, cursor home, default attributes), so the login
++ * prompt appears on a clean black screen. A plain open or a keypress never
++ * ends the splash; a prompt does, through PE_enter_text_console().
++ */
++
++/*
++ * NextBSD (nextbsd/nextbsd#865): the display server gave the screen back
++ * (it exits at a restart or shutdown; vt_pe_drm_master()).  Nothing has been said on this
++ * window since the splash, so there is nothing to show: a fresh window,
++ * no cursor, and the framebuffer black now, not at the next flush, so the
++ * boot picture still in it is never seen.  getty shows the cursor again
++ * when it takes the console (vt_pe_tty_ctty).
++ */
++static void
++vt_pe_quiet_window(struct vt_window *vw)
++{
++	struct vt_device *vd = vw->vw_device;
++	struct terminal *tm = vw->vw_terminal;
++	struct winsize wsz;
++
++	if (tm != NULL) {
++		wsz = tm->tm_winsize;
++		terminal_set_winsize(tm, &wsz);
++	}
++	vtbuf_clearhistory(&vw->vw_buf);
++	vtbuf_cursor_visibility(&vw->vw_buf, 0);
++	VT_LOCK(vd);
++	if (vd->vd_driver != NULL && vd->vd_driver->vd_blank != NULL)
++		vd->vd_driver->vd_blank(vd, TC_BLACK);
++	vd->vd_flags |= VDF_INVALID;
++	VT_UNLOCK(vd);
++}
++
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1073): a display server takes the screen by
++ * becoming DRM master and gives it back by dropping it (closing the device,
++ * or dying), as xnu's WindowServer opens and closes its IOFramebuffer. The
++ * platform expert turns that into kPEReleaseScreen/kPEAcquireScreen; no VT
++ * mode is involved. This runs first: when the last master goes on a
++ * graphics boot and no text console ever had the screen, the window starts
++ * afresh, black with no cursor (#865), before text comes back, so the boot
++ * picture behind it is never seen.
++ */
++static bool vt_pe_text_owned;
++static u_int vt_pe_masters;
++
++static void
++vt_pe_drm_master(void *arg __unused, device_t dev __unused, int acquired)
++{
++	struct vt_device *vd = main_vd;
++	struct vt_window *vw;
++	u_int n;
++
++	if (acquired) {
++		atomic_add_int(&vt_pe_masters, 1);
++		return;
++	}
++	do {
++		n = atomic_load_int(&vt_pe_masters);
++		if (n == 0)
++			return;
++	} while (!atomic_cmpset_int(&vt_pe_masters, n, n - 1));
++	if (n != 1 || vd == NULL || vd->vd_driver == NULL)
++		return;
++	VT_LOCK(vd);
++	vw = vd->vd_curwindow;
++	VT_UNLOCK(vd);
++	if (vw == NULL)
++		return;
++	if (PE_boot_display() == GRAPHICS_MODE && !vt_pe_text_owned)
++		vt_pe_quiet_window(vw);
++	VT_LOCK(vd);
++	vd->vd_flags |= VDF_INVALID;
++	VT_UNLOCK(vd);
++	vt_resume_flush_timer(vw, 0);
++}
++
++static void
++vt_pe_tty_ctty(void *arg __unused, struct tty *tp)
++{
++	struct vt_device *vd = main_vd;
++	struct vt_window *vw;
++	struct terminal *tm;
++	struct winsize wsz;
++
++	if (PE_boot_display() != GRAPHICS_MODE || vd->vd_driver == NULL)
++		return;
++	VT_LOCK(vd);
++	vw = vd->vd_curwindow;
++	VT_UNLOCK(vd);
++	if (vw == NULL || (tm = vw->vw_terminal) == NULL || tm->tm_tty != tp)
++		return;
++	if (!PE_graphics_console_active())
++		return;
++
++	/* A fresh window, still hidden behind the splash. */
++	wsz = tm->tm_winsize;
++	terminal_set_winsize(tm, &wsz);
++	vtbuf_clearhistory(&vw->vw_buf);
++	/* the cursor a display server's exit may have hidden */
++	vtbuf_cursor_visibility(&vw->vw_buf, 1);
++
++	vt_pe_text_owned = true;
++	PE_initialize_console(NULL, kPETextScreen);
++
++	VT_LOCK(vd);
++	vd->vd_flags |= VDF_INVALID;
++	VT_UNLOCK(vd);
++	vt_resume_flush_timer(vw, 0);
++}
++
++static void
++vt_pe_evh_init(void *arg __unused)
++{
++	if (!vty_enabled(VTY_VT))
++		return;
++	EVENTHANDLER_REGISTER(pe_tty_ctty, vt_pe_tty_ctty, NULL,
++	    EVENTHANDLER_PRI_ANY);
++	EVENTHANDLER_REGISTER(pe_drm_master, vt_pe_drm_master, NULL,
++	    EVENTHANDLER_PRI_FIRST);
++}
++SYSINIT(vt_pe_evh, SI_SUB_CONFIGURE, SI_ORDER_ANY, vt_pe_evh_init, NULL);
++
+ static int
+ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+     struct thread *td)
+@@ -2595,7 +2745,7 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ 	struct vt_window *vw = tm->tm_softc;
+ 	struct vt_device *vd = vw->vw_device;
+ 	keyboard_t *kbd;
+-	int error, i, s;
++	int error, i;
+ #if defined(COMPAT_FREEBSD6) || defined(COMPAT_FREEBSD5) || \
+     defined(COMPAT_FREEBSD4) || defined(COMPAT_43)
+ 	int ival;
+@@ -2648,6 +2798,26 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ skip_thunk:
+ #endif
+ 
++	/*
++	 * NextBSD (E93, nextbsd/nextbsd#1076): one console, no virtual
++	 * terminals, as on xnu. A display server takes the screen by becoming
++	 * DRM master (#1073), not with a VT mode, and there is no other window
++	 * to switch to, so the VT mode, switching and I/O-privilege ioctls are
++	 * gone. Keyboard, keymap, font and history ioctls stay.
++	 */
++	switch (cmd) {
++	case KDSETMODE:
++	case KDENABIO:
++	case KDDISABIO:
++	case VT_ACTIVATE:
++	case VT_WAITACTIVE:
++	case VT_SETMODE:
++	case VT_RELDISP:
++	case VT_LOCKSWITCH:
++	case VT_OPENQRY:
++		return (ENOTTY);
++	}
++
+ 	switch (cmd) {
+ 	case KDSETRAD:		/* set keyboard repeat & delay rates (old) */
+ 		if (*(int *)data & ~0x7f)
+@@ -2760,8 +2930,8 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ 		return (error);
+ 	}
+ 	case KDGETMODE:
+-		*(int *)data = (vw->vw_flags & VWF_GRAPHICS) ?
+-		    KD_GRAPHICS : KD_TEXT;
++		/* NextBSD (#1076): the console is always text to its users. */
++		*(int *)data = KD_TEXT;
+ 		return (0);
+ 	case KDGKBMODE: {
+ 		error = 0;
+@@ -2928,44 +3098,6 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ 			sm->scrmap[i] = i;
+ 		return (0);
+ 	}
+-	case KDSETMODE:
+-		/*
+-		 * FIXME: This implementation is incomplete compared to
+-		 * syscons.
+-		 */
+-		switch (*(int *)data) {
+-		case KD_TEXT:
+-		case KD_TEXT1:
+-		case KD_PIXEL:
+-			vw->vw_flags &= ~VWF_GRAPHICS;
+-			break;
+-		case KD_GRAPHICS:
+-			vw->vw_flags |= VWF_GRAPHICS;
+-			break;
+-		}
+-		return (0);
+-	case KDENABIO:		/* allow io operations */
+-		error = priv_check(td, PRIV_IO);
+-		if (error != 0)
+-			return (error);
+-		error = securelevel_gt(td->td_ucred, 0);
+-		if (error != 0)
+-			return (error);
+-#if defined(__i386__)
+-		td->td_frame->tf_eflags |= PSL_IOPL;
+-#elif defined(__amd64__)
+-		if (fred)
+-			return (EINVAL);
+-		td->td_frame->tf_rflags |= PSL_IOPL;
+-#endif
+-		return (0);
+-	case KDDISABIO:		/* disallow io operations (default) */
+-#if defined(__i386__)
+-		td->td_frame->tf_eflags &= ~PSL_IOPL;
+-#elif defined(__amd64__)
+-		td->td_frame->tf_rflags &= ~PSL_IOPL;
+-#endif
+-		return (0);
+ 	case KDMKTONE:		/* sound the bell */
+ 		vtterm_beep(tm, *(u_int *)data);
+ 		return (0);
+@@ -3011,155 +3143,16 @@ vtterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data,
+ 		}
+ 		mtx_unlock(&Giant);
+ 		return (error);
+-	case VT_ACTIVATE: {
+-		int win;
+-		win = *(int *)data - 1;
+-		DPRINTF(5, "%s%d: VT_ACTIVATE ttyv%d ", SC_DRIVER_NAME,
+-		    VT_UNIT(vw), win);
+-		if ((win >= VT_MAXWINDOWS) || (win < 0))
+-			return (EINVAL);
+-		return (vt_proc_window_switch(vd->vd_windows[win]));
+-	}
+ 	case VT_GETACTIVE:
+ 		*(int *)data = vd->vd_curwindow->vw_number + 1;
+ 		return (0);
+ 	case VT_GETINDEX:
+ 		*(int *)data = vw->vw_number + 1;
+ 		return (0);
+-	case VT_LOCKSWITCH:
+-		/* TODO: Check current state, switching can be in progress. */
+-		if ((*(int *)data) == 0x01)
+-			vw->vw_flags |= VWF_VTYLOCK;
+-		else if ((*(int *)data) == 0x02)
+-			vw->vw_flags &= ~VWF_VTYLOCK;
+-		else
+-			return (EINVAL);
+-		return (0);
+-	case VT_OPENQRY:
+-		VT_LOCK(vd);
+-		for (i = 0; i < VT_MAXWINDOWS; i++) {
+-			vw = vd->vd_windows[i];
+-			if (vw == NULL)
+-				continue;
+-			if (!(vw->vw_flags & VWF_OPENED)) {
+-				*(int *)data = vw->vw_number + 1;
+-				VT_UNLOCK(vd);
+-				return (0);
+-			}
+-		}
+-		VT_UNLOCK(vd);
+-		return (EINVAL);
+-	case VT_WAITACTIVE: {
+-		unsigned int idx;
+-
+-		error = 0;
+-
+-		idx = *(unsigned int *)data;
+-		if (idx > VT_MAXWINDOWS)
+-			return (EINVAL);
+-		if (idx > 0)
+-			vw = vd->vd_windows[idx - 1];
+-
+-		VT_LOCK(vd);
+-		while (vd->vd_curwindow != vw && error == 0)
+-			error = cv_wait_sig(&vd->vd_winswitch, &vd->vd_lock);
+-		VT_UNLOCK(vd);
+-		return (error);
+-	}
+-	case VT_SETMODE: {	/* set screen switcher mode */
+-		struct vt_mode *mode;
+-		struct proc *p1;
+-
+-		mode = (struct vt_mode *)data;
+-		DPRINTF(5, "%s%d: VT_SETMODE ", SC_DRIVER_NAME, VT_UNIT(vw));
+-		if (vw->vw_smode.mode == VT_PROCESS) {
+-			p1 = pfind(vw->vw_pid);
+-			if (vw->vw_proc == p1 && vw->vw_proc != td->td_proc) {
+-				if (p1)
+-					PROC_UNLOCK(p1);
+-				DPRINTF(5, "error EPERM\n");
+-				return (EPERM);
+-			}
+-			if (p1)
+-				PROC_UNLOCK(p1);
+-		}
+-		if (mode->mode == VT_AUTO) {
+-			vw->vw_smode.mode = VT_AUTO;
+-			vw->vw_proc = NULL;
+-			vw->vw_pid = 0;
+-			DPRINTF(5, "VT_AUTO, ");
+-			if (vw == vw->vw_device->vd_windows[VT_CONSWINDOW])
+-				cnavailable(vw->vw_terminal->consdev, TRUE);
+-			/* were we in the middle of the vty switching process? */
+-			if (finish_vt_rel(vw, TRUE, &s) == 0)
+-				DPRINTF(5, "reset WAIT_REL, ");
+-			if (finish_vt_acq(vw) == 0)
+-				DPRINTF(5, "reset WAIT_ACQ, ");
+-			return (0);
+-		} else if (mode->mode == VT_PROCESS) {
+-			if (!(_SIG_VALID(mode->relsig) &&
+-			    _SIG_VALID(mode->acqsig) &&
+-			    (mode->frsig == 0 || _SIG_VALID(mode->frsig)))) {
+-				DPRINTF(5, "error EINVAL\n");
+-				return (EINVAL);
+-			}
+-			DPRINTF(5, "VT_PROCESS %d, ", td->td_proc->p_pid);
+-			bcopy(data, &vw->vw_smode, sizeof(struct vt_mode));
+-			vw->vw_proc = td->td_proc;
+-			vw->vw_pid = vw->vw_proc->p_pid;
+-			if (vw == vw->vw_device->vd_windows[VT_CONSWINDOW])
+-				cnavailable(vw->vw_terminal->consdev, FALSE);
+-		} else {
+-			DPRINTF(5, "VT_SETMODE failed, unknown mode %d\n",
+-			    mode->mode);
+-			return (EINVAL);
+-		}
+-		DPRINTF(5, "\n");
+-		return (0);
+-	}
+ 	case VT_GETMODE:	/* get screen switcher mode */
+ 		bcopy(&vw->vw_smode, data, sizeof(struct vt_mode));
+ 		return (0);
+ 
+-	case VT_RELDISP:	/* screen switcher ioctl */
+-		/*
+-		 * This must be the current vty which is in the VT_PROCESS
+-		 * switching mode...
+-		 */
+-		if ((vw != vd->vd_curwindow) || (vw->vw_smode.mode !=
+-		    VT_PROCESS)) {
+-			return (EINVAL);
+-		}
+-		/* ...and this process is controlling it. */
+-		if (vw->vw_proc != td->td_proc) {
+-			return (EPERM);
+-		}
+-		error = EINVAL;
+-		switch(*(int *)data) {
+-		case VT_FALSE:	/* user refuses to release screen, abort */
+-			if ((error = finish_vt_rel(vw, FALSE, &s)) == 0)
+-				DPRINTF(5, "%s%d: VT_RELDISP: VT_FALSE\n",
+-				    SC_DRIVER_NAME, VT_UNIT(vw));
+-			break;
+-		case VT_TRUE:	/* user has released screen, go on */
+-			/* finish_vt_rel(..., TRUE, ...) should not be locked */
+-			if (vw->vw_flags & VWF_SWWAIT_REL) {
+-				if ((error = finish_vt_rel(vw, TRUE, &s)) == 0)
+-					DPRINTF(5, "%s%d: VT_RELDISP: VT_TRUE\n",
+-					    SC_DRIVER_NAME, VT_UNIT(vw));
+-			} else {
+-				error = EINVAL;
+-			}
+-			return (error);
+-		case VT_ACKACQ:	/* acquire acknowledged, switch completed */
+-			if ((error = finish_vt_acq(vw)) == 0)
+-				DPRINTF(5, "%s%d: VT_RELDISP: VT_ACKACQ\n",
+-				    SC_DRIVER_NAME, VT_UNIT(vw));
+-			break;
+-		default:
+-			break;
+-		}
+-		return (error);
+ 	}
+ 
+ 	return (ENOIOCTL);
+@@ -3208,7 +3201,7 @@ vt_upgrade(struct vt_device *vd)
+ 	if (main_vd->vd_driver == NULL)
+ 		return;
+ 
+-	for (i = 0; i < VT_MAXWINDOWS; i++) {
++	for (i = 0; i < VT_NWINDOWS; i++) {
+ 		vw = vd->vd_windows[i];
+ 		if (vw == NULL) {
+ 			/* New window. */
+@@ -3275,7 +3268,7 @@ vt_resize(struct vt_device *vd)
+ 	struct vt_window *vw;
+ 	int i;
+ 
+-	for (i = 0; i < VT_MAXWINDOWS; i++) {
++	for (i = 0; i < VT_NWINDOWS; i++) {
+ 		vw = vd->vd_windows[i];
+ 		VT_LOCK(vd);
+ 		/* Assign default font to window, if not textmode. */
+diff --git a/sys/dev/vt/vt_cpulogos.c b/sys/dev/vt/vt_cpulogos.c
+index b50493503260..f57fadb842c1 100644
+--- a/sys/dev/vt/vt_cpulogos.c
++++ b/sys/dev/vt/vt_cpulogos.c
+@@ -172,7 +172,7 @@ vt_fini_logos(void *dummy __unused, int pending __unused)
+ 	vt_draw_logo_cpus = 0;
+ 	VT_UNLOCK(vd);
+ 
+-	for (i = 0; i < VT_MAXWINDOWS; i++) {
++	for (i = 0; i < VT_NWINDOWS; i++) {
+ 		vw = vd->vd_windows[i];
+ 		if (vw == NULL)
+ 			continue;
+diff --git a/sys/kern/tty.c b/sys/kern/tty.c
+index 148ea398b730..7dda37d706c9 100644
+--- a/sys/kern/tty.c
++++ b/sys/kern/tty.c
+@@ -49,6 +49,7 @@
+ #include <sys/limits.h>
+ #include <sys/malloc.h>
+ #include <sys/mount.h>
++#include <sys/pexpert.h>
+ #include <sys/poll.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
+@@ -864,6 +865,14 @@ ttydev_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag,
+ 	error = tty_ioctl(tp, cmd, data, fflag, td);
+ done:	tty_unlock(tp);
+ 
++	/*
++	 * NextBSD (E19): a session took this tty as its controlling
++	 * terminal.  On the splash VT that is getty taking the screen, the
++	 * one point where the boot splash gives way to a text console.
++	 */
++	if (cmd == TIOCSCTTY && error == 0)
++		EVENTHANDLER_INVOKE(pe_tty_ctty, tp);
++
+ 	return (error);
+ }
+ 

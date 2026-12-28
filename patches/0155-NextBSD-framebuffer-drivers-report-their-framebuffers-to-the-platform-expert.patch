@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joe Maloney <jpm820@gmail.com>
+Date: Sun, 27 Dec 2026 20:41:41 -0600
+Subject: [PATCH] NextBSD: framebuffer drivers report their framebuffers to the
+ platform expert
+
+nextbsd/nextbsd#1067. On xnu the framebuffer driver reports the console's
+framebuffer to the platform expert itself: IOFramebuffer's
+setConsoleInfo() calls PE_initialize_console() with kPEDisableScreen,
+kPEBaseAddressChange and kPEEnableScreen, and the console only follows.
+NextBSD's drivers handed their framebuffer to vt(4), and vt(4) reported it
+for them: vt_fb_init() offered it with PE_boot_console_fb(), and patch
+0098 made vt_replace_backend() and vt_deallocate() send the console ops
+around every backend switch.
+
+Now the drivers report it, and vt(4) is only the text renderer they hand
+the framebuffer to:
+- efifb, vbefb and simplefb offer the booter's framebuffer with
+  PE_boot_console_fb() before vt_fb_init(). On a graphics boot the
+  platform expert paints the boot splash and owns the screen.
+- fbd(4) (bcm2835_fbd and other fbd drivers) and virtio_gpu bracket
+  handing a framebuffer to vt(4) with PE_console_fb_arriving() and
+  PE_console_fb_arrived(): the booter's framebuffer (including one
+  PE_late_console_fb() just adopted) is taken as it is, and any other
+  framebuffer that arrives while graphics own the screen pauses the
+  spinner, gets the splash painted in before its first scanout, and the
+  console moves onto it once vt(4) adopted it.
+- fbd(4) and virtio_gpu report the departure with
+  PE_console_fb_departing() before the driver frees the buffer, so the
+  spinner lets go of it and its flush first (the race patch 0058 closed
+  for vt(4) itself).
+- drm-kmod's drmfb already sends the arrival ops itself (drm-kmod-patch
+  0009-0011 in nextbsd-kernel-extensions-graphics), and its departure
+  moves there too.
+- vt_fb_init() clears a framebuffer only when graphics do not own the
+  screen (PE_graphics_console_active()); that part is in patch 0156, with
+  the rest of vt(4)'s platform-expert glue.
+
+Patch 0098 is retired. On a text boot (-v, -s, a serial console, no
+framebuffer) none of the new calls do anything, so verbose and serial
+boots are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/dev/fb/fbd.c                  | 18 +++++++++++++
+ sys/dev/virtio/gpu/virtio_gpu.c   | 43 +++++++++++++++++++------------
+ sys/dev/vt/hw/efifb/efifb.c       |  9 +++++++
+ sys/dev/vt/hw/simplefb/simplefb.c |  9 +++++++
+ sys/dev/vt/hw/vbefb/vbefb.c       |  9 +++++++
+ 5 files changed, 71 insertions(+), 17 deletions(-)
+
+diff --git a/sys/dev/fb/fbd.c b/sys/dev/fb/fbd.c
+index f74c11bbf86b..9256a4013f83 100644
+--- a/sys/dev/fb/fbd.c
++++ b/sys/dev/fb/fbd.c
+@@ -42,6 +42,7 @@
+ #include <sys/module.h>
+ #include <sys/queue.h>
+ #include <sys/fbio.h>
++#include <sys/pexpert.h>
+ 
+ #include <machine/bus.h>
+ 
+@@ -231,6 +232,7 @@ fbd_register(struct fb_info* info)
+ {
+ 	struct fb_list_entry *entry;
+ 	int err, first;
++	bool pe;
+ 
+ 	first = 0;
+ 	if (LIST_EMPTY(&fb_list_head))
+@@ -252,7 +254,18 @@ fbd_register(struct fb_info* info)
+ 		return (err);
+ 
+ 	if (first) {
++		/*
++		 * NextBSD (E93, nextbsd/nextbsd#1067): the framebuffer's
++		 * arrival goes to the platform expert, as xnu's IOFramebuffer
++		 * reports it, not through vt(4): the booter's framebuffer is
++		 * adopted with the boot splash on it, and any other one
++		 * arriving while graphics own the screen gets the splash
++		 * painted in before vt(4) shows it, then the console moves.
++		 */
++		pe = PE_console_fb_arriving(info);
+ 		err = vt_fb_attach(info);
++		if (pe)
++			PE_console_fb_arrived(info, err == 0);
+ 		if (err)
+ 			return (err);
+ 	}
+@@ -270,6 +283,11 @@ fbd_unregister(struct fb_info* info)
+ 			LIST_REMOVE(entry, fb_list);
+ 			if (LIST_EMPTY(&fb_list_head))
+ 				vt_fb_detach(info);
++			/*
++			 * NextBSD (E93, #1067): the driver frees `info' next;
++			 * the boot spinner lets go of it first.
++			 */
++			PE_console_fb_departing(info);
+ 			free(entry, M_DEVBUF);
+ 			return (0);
+ 		}
+diff --git a/sys/dev/virtio/gpu/virtio_gpu.c b/sys/dev/virtio/gpu/virtio_gpu.c
+index b78eaa794f55..751c95a4b1d1 100644
+--- a/sys/dev/virtio/gpu/virtio_gpu.c
++++ b/sys/dev/virtio/gpu/virtio_gpu.c
+@@ -347,11 +347,12 @@ static int
+ vtgpu_attach(device_t dev)
+ {
+ 	struct vtgpu_softc *sc;
+-	bool console, prefilled;
+-	int error;
++	bool console, pe, prefilled;
++	int error, vterr;
+ 
+ 	sc = device_get_softc(dev);
+ 	console = false;
++	pe = false;
+ 	prefilled = false;
+ 	sc->vtgpu_have_fb_info = false;
+ 	sc->vtgpu_dev = dev;
+@@ -409,14 +410,18 @@ vtgpu_attach(device_t dev)
+ 		PE_late_console_fb(&sc->vtgpu_fb_info);
+ 
+ 	/*
+-	 * NextBSD (E19): while the boot splash owns the screen, the new
+-	 * buffer starts as the splash, not black (kPERefreshBootGraphics
+-	 * paints into it without making it the console yet).
++	 * NextBSD (E93, nextbsd/nextbsd#1067): the driver reports its
++	 * framebuffer to the platform expert itself, as xnu's IOFramebuffer
++	 * does, before vt(4) sees it. The buffer PE_late_console_fb() just
++	 * made the console's is adopted with the boot splash painted in
++	 * (kPEAcquireScreen); while another framebuffer's splash owns the
++	 * screen, the spinner pauses and the splash is painted into the new
++	 * buffer (kPERefreshBootGraphics) until PE_console_fb_arrived() moves
++	 * the console onto it. Either way it starts as the splash, not black.
+ 	 */
++	if (console)
++		pe = PE_console_fb_arriving(&sc->vtgpu_fb_info);
+ 	prefilled = console && PE_graphics_console_active();
+-	if (prefilled)
+-		PE_initialize_console_fb(&sc->vtgpu_fb_info,
+-		    kPERefreshBootGraphics);
+ 
+ 	/* Create the 2d resource */
+ 	error = vtgpu_create_2d(sc);
+@@ -453,8 +458,12 @@ vtgpu_attach(device_t dev)
+ 	 * still offers it to VirtIOGraphics.
+ 	 */
+ 	if (console) {
+-		vt_allocate(&vtgpu_fb_driver, &sc->vtgpu_fb_info);
++		vterr = vt_allocate(&vtgpu_fb_driver, &sc->vtgpu_fb_info);
+ 		sc->vtgpu_have_fb_info = true;
++		if (pe) {
++			PE_console_fb_arrived(&sc->vtgpu_fb_info, vterr == 0);
++			pe = false;
++		}
+ 	}
+ 
+ 	error = vtgpu_transfer_to_host_2d(sc, 0, 0, sc->vtgpu_fb_info.fb_width,
+@@ -473,6 +482,9 @@ vtgpu_attach(device_t dev)
+ 		PE_set_console_flush(&sc->vtgpu_fb_info, vtgpu_pe_flush);
+ 
+ fail:
++	/* NextBSD (#1067): close the console move vt(4) never got. */
++	if (pe)
++		PE_console_fb_arrived(&sc->vtgpu_fb_info, false);
+ 	if (error != 0)
+ 		vtgpu_detach(dev);
+ 
+@@ -563,15 +575,12 @@ vtgpu_detach(device_t dev)
+ 	if (sc->vtgpu_have_fb_info)
+ 		vt_deallocate(&vtgpu_fb_driver, &sc->vtgpu_fb_info);
+ 	/*
+-	 * NextBSD (E19): the splash spinner must let go of the buffer and its
+-	 * flush before both are freed below.  vt_deallocate() does that when
+-	 * this is still vt's backend; a Disable/Enable pair covers the case
+-	 * where another backend (drmfb) already replaced it.
++	 * NextBSD (E93, nextbsd/nextbsd#1067): the splash spinner must let go
++	 * of the buffer and its flush before both are freed below, whether or
++	 * not it is still vt's backend. The driver reports the departure
++	 * itself, as xnu's IOFramebuffer does.
+ 	 */
+-	if (PE_boot_display() == GRAPHICS_MODE) {
+-		PE_initialize_console_fb(&sc->vtgpu_fb_info, kPEDisableScreen);
+-		PE_initialize_console(NULL, kPEEnableScreen);
+-	}
++	PE_console_fb_departing(&sc->vtgpu_fb_info);
+ 	if (sc->vtgpu_handoff) {
+ 		/* NextBSD: the host still shows it; see vtgpu_handoff(). */
+ 		vtgpu_handed_off.dev = dev;
+diff --git a/sys/dev/vt/hw/efifb/efifb.c b/sys/dev/vt/hw/efifb/efifb.c
+index ad49b6735998..e5ed2ce3ff84 100644
+--- a/sys/dev/vt/hw/efifb/efifb.c
++++ b/sys/dev/vt/hw/efifb/efifb.c
+@@ -41,6 +41,8 @@
+ #include <vm/vm.h>
+ #include <vm/pmap.h>
+ 
++#include <sys/pexpert.h>
++
+ #include <dev/vt/vt.h>
+ #include <dev/vt/hw/fb/vt_fb.h>
+ #include <dev/vt/colors/vt_termcolors.h>
+@@ -163,6 +165,13 @@ vt_efifb_init(struct vt_device *vd)
+ 	info->fb_vbase = (intptr_t)pmap_mapdev_attr(info->fb_pbase,
+ 	    info->fb_size, memattr);
+ 
++	/*
++	 * NextBSD (E93, nextbsd/nextbsd#1067): the driver reports the booter's
++	 * framebuffer to the platform expert itself, as xnu's IOFramebuffer
++	 * does. On a graphics boot it paints the boot splash and owns the
++	 * screen (kPEAcquireScreen), and vt(4) does not clear it.
++	 */
++	(void)PE_boot_console_fb(info);
+ 	vt_fb_init(vd);
+ 
+ 	return (CN_INTERNAL);
+diff --git a/sys/dev/vt/hw/simplefb/simplefb.c b/sys/dev/vt/hw/simplefb/simplefb.c
+index 6983b41b3888..539def5fb812 100644
+--- a/sys/dev/vt/hw/simplefb/simplefb.c
++++ b/sys/dev/vt/hw/simplefb/simplefb.c
+@@ -37,6 +37,8 @@
+ #include <vm/vm.h>
+ #include <vm/pmap.h>
+ 
++#include <sys/pexpert.h>
++
+ #include <dev/vt/vt.h>
+ #include <dev/vt/hw/fb/vt_fb.h>
+ #include <dev/vt/colors/vt_termcolors.h>
+@@ -209,6 +211,13 @@ vt_simplefb_init(struct vt_device *vd)
+ 	    size, VM_MEMATTR_WRITE_COMBINING);
+ 	sc->fb_size = size;
+ 
++	/*
++	 * NextBSD (E93, nextbsd/nextbsd#1067): the driver reports the booter's
++	 * framebuffer to the platform expert itself, as xnu's IOFramebuffer
++	 * does. On a graphics boot it paints the boot splash and owns the
++	 * screen (kPEAcquireScreen), and vt(4) does not clear it.
++	 */
++	(void)PE_boot_console_fb(sc);
+ 	vt_fb_init(vd);
+ 
+ 	return (CN_INTERNAL);
+diff --git a/sys/dev/vt/hw/vbefb/vbefb.c b/sys/dev/vt/hw/vbefb/vbefb.c
+index 0f9d9257948c..5724b92dfd40 100644
+--- a/sys/dev/vt/hw/vbefb/vbefb.c
++++ b/sys/dev/vt/hw/vbefb/vbefb.c
+@@ -41,6 +41,8 @@
+ #include <vm/vm.h>
+ #include <vm/pmap.h>
+ 
++#include <sys/pexpert.h>
++
+ #include <dev/vt/vt.h>
+ #include <dev/vt/hw/fb/vt_fb.h>
+ #include <dev/vt/colors/vt_termcolors.h>
+@@ -138,6 +140,13 @@ vt_vbefb_init(struct vt_device *vd)
+ 	info->fb_vbase = (intptr_t)pmap_mapdev_attr(info->fb_pbase,
+ 	    info->fb_size, VM_MEMATTR_WRITE_COMBINING);
+ 
++	/*
++	 * NextBSD (E93, nextbsd/nextbsd#1067): the driver reports the booter's
++	 * framebuffer to the platform expert itself, as xnu's IOFramebuffer
++	 * does. On a graphics boot it paints the boot splash and owns the
++	 * screen (kPEAcquireScreen), and vt(4) does not clear it.
++	 */
++	(void)PE_boot_console_fb(info);
+ 	vt_fb_init(vd);
+ 
+ 	return (CN_INTERNAL);
