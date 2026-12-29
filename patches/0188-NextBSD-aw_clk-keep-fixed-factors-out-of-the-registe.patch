@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:00:12 +0100
+Subject: [PATCH] NextBSD: aw_clk: keep fixed factors out of the
+ registers
+
+Setting a rate ORed the value of a fixed factor into the register, at
+shift 0. The A64 pll_audio has a fixed k of 1 and its m divider at shift
+0, so asking for 24.576 MHz wrote m=26 instead of 25 and gave 23.630769
+MHz: sound devices ran 3.8 percent slow.
+---
+ sys/dev/clk/allwinner/aw_clk.h | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/sys/dev/clk/allwinner/aw_clk.h b/sys/dev/clk/allwinner/aw_clk.h
+index 948adc27..4dda554d 100644
+--- a/sys/dev/clk/allwinner/aw_clk.h
++++ b/sys/dev/clk/allwinner/aw_clk.h
+@@ -162,8 +162,14 @@ aw_clk_factor_get_value(struct aw_clk_factor *factor, uint32_t raw)
+ {
+ 	uint32_t val;
+ 
+-	if (factor->flags & AW_CLK_FACTOR_FIXED)
+-		return (factor->value);
++	/*
++	 * Callers put the result into the factor's register field, and a
++	 * fixed factor has none: its value would be ORed into whatever field
++	 * sits at shift 0.
++	 */
++	if (factor->flags & AW_CLK_FACTOR_FIXED) {
++		return (0);
++	}
+ 
+ 	if (factor->flags & AW_CLK_FACTOR_ZERO_BASED)
+ 		val = raw;
