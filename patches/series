@@ -134,3 +134,8 @@
 0159-NextBSD-the-console-terminal-changes-text-through-the-video-console-s-gc_ops.patch
 0160-NextBSD-vt-4-renders-the-video-console-s-terminal.patch
 0161-NextBSD-vt-4-has-no-window-layer.patch
+0162-NextBSD-aw_r_intc-leaves-two-cell-nodes-to-aw_nmi.patch
+0163-NextBSD-axp81x-fix-the-DCDC5-voltage-steps.patch
+0164-NextBSD-axp81x-keep-voltages-that-are-in-range.patch
+0165-NextBSD-axp81x-let-the-interrupt-handler-sleep.patch
+0166-NextBSD-axp81x-do-not-read-past-the-regulator-table.patch

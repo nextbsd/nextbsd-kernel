@@ -40,6 +40,9 @@ the base branch moves &mdash; they are carried, not owned.
 |---|---|---|
 | `0010-virtio_console-*` | `networkextension/freebsd-src` @ `cf50f191e`, branch `apple-vz-virtio-console` | not submitted |
 | `0117-mmccam-SDIO-cards-run-4-bit-at-25-MHz` | `narqo/freebsd-brcmfmac` @ `9adbe77`, `patches/03-mmccam-sdio-set-fullspeed-clock-and-4bit-bus-width.patch` | not submitted |
+| `0163-NextBSD-axp81x-fix-the-DCDC5-voltage-steps` | `freebsd/freebsd-src` @ `486633127e37` | in FreeBSD main |
+| `0164-NextBSD-axp81x-keep-voltages-that-are-in-range` | reduced from `freebsd/freebsd-src` @ `7ea71c136c20` and `5ca038636a54` | in FreeBSD main |
+| `0165-NextBSD-axp81x-let-the-interrupt-handler-sleep` | reduced from `freebsd/freebsd-src` @ `732778856725` | in FreeBSD main |
 
 `0010` is required on Apple's Virtualization.framework: VZ publishes no GOP and
 its ACPI carries no SPCR, so a virtio-console consdev is the only console a
