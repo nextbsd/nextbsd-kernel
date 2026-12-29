@@ -134,3 +134,6 @@
 0159-NextBSD-the-console-terminal-changes-text-through-the-video-console-s-gc_ops.patch
 0160-NextBSD-vt-4-renders-the-video-console-s-terminal.patch
 0161-NextBSD-vt-4-has-no-window-layer.patch
+0167-NextBSD-audio_soc-read-the-dai-link-node-of-a-sound-.patch
+0168-NextBSD-audio_soc-honor-the-format-property.patch
+0169-NextBSD-allwinner-codecs-accept-set_sysclk.patch
