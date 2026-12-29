@@ -1,0 +1,19 @@
+#!/bin/sh
+# Usage: board-ser SECONDS ['line']   (lines on stdin when no argument is given)
+# Sends lines to the board's serial console through the user's attached screen session and
+# prints what came back. One line per paste, SECONDS apart: U-Boot has no flow control.
+# readbuf/paste, not "stuff": stuff interprets backslashes, ^ and $.
+# Output is read from the screen log: hardcopy wraps at 80 columns and is written late.
+L=${BOARD_LOG:-$HOME/board-serial.log}; B=$(mktemp)
+S=$(screen -ls | awk '/\t[0-9]+\./{print $1; exit}')
+[ -n "$S" ] || { echo "no screen session: ask the user to run: screen /dev/ttyUSB0 115200" >&2; exit 1; }
+screen -S "$S" -X logfile "$L"; screen -S "$S" -X logfile flush 0; screen -S "$S" -X log on
+[ -f "$L" ] || : > "$L"
+N=$(stat -c %s "$L"); T=$1
+send() { printf '%s\n' "$1" > "$B"; screen -S "$S" -X readbuf "$B"; screen -S "$S" -X paste .; sleep "$T"; }
+if [ $# -ge 2 ]; then send "$2"; else while IFS= read -r line; do send "$line"; done; fi
+sleep 1.5
+# identifiers never reach the conversation or a saved file
+tail -c +$((N+1)) "$L" | tr -d '\r' | sed -E -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' \
+  -e 's/([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}/<mac>/g' -e 's/(Serial Number |SN )[0-9A-Fa-f]+/\1<sn>/g'|SN )[0-9A-Fa-f]+/\1<sn>/g'
+rm -f "$B"
