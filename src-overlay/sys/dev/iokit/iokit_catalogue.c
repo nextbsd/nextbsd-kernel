@@ -813,6 +813,10 @@ iocat_scan_of_subtree(device_t bus, struct iocat_tally *t)
 		compat = ofw_bus_get_compat(kids[i]);
 		if (compat == NULL || *compat == '\0')
 			continue;	/* not an OF node we can match */
+		/* No driver may attach to it, so a kext would load for nothing. */
+		if (!ofw_bus_status_okay(kids[i])) {
+			continue;
+		}
 		t->checked++;
 		if (device_get_driver(kids[i]) != NULL)
 			continue;	/* already has a real owner */
@@ -1385,6 +1389,10 @@ iocat_device_nomatch(void *arg __unused, device_t dev)
 		compat = ofw_bus_get_compat(dev);
 		if (compat == NULL || *compat == '\0')
 			return;
+		/* Newbus also reports disabled nodes as unmatched. */
+		if (!ofw_bus_status_okay(dev)) {
+			return;
+		}
 		w = malloc(sizeof(*w), M_IOCAT, M_NOWAIT | M_ZERO);
 		if (w == NULL)
 			return;
