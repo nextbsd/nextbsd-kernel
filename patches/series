@@ -134,3 +134,4 @@
 0159-NextBSD-the-console-terminal-changes-text-through-the-video-console-s-gc_ops.patch
 0160-NextBSD-vt-4-renders-the-video-console-s-terminal.patch
 0161-NextBSD-vt-4-has-no-window-layer.patch
+0175-NextBSD-vt_simplefb-gives-the-boot-splash-its-frameb.patch
