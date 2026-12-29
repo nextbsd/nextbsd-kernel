@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:59:51 +0100
+Subject: [PATCH] NextBSD: axp81x: let a rail settle after a voltage
+ change
+
+cpufreq raises vdd-cpux and then the CPU clock at once, while the rail is
+still ramping. Report a settle delay so the clock waits for the voltage.
+---
+ sys/arm/allwinner/axp81x.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/sys/arm/allwinner/axp81x.c b/sys/arm/allwinner/axp81x.c
+index bd3a5f37..3243a7ab 100644
+--- a/sys/arm/allwinner/axp81x.c
++++ b/sys/arm/allwinner/axp81x.c
+@@ -875,6 +875,9 @@ axp8xx_regnode_status(struct regnode *regnode, int *status)
+ 	return (0);
+ }
+ 
++/* Covers the largest CPU operating point step, 260 mV, at 2.5 mV/us. */
++#define	AXP_VOLTAGE_SETTLE_US	200
++
+ static int
+ axp8xx_regnode_set_voltage(struct regnode *regnode, int min_uvolt,
+     int max_uvolt, int *udelay)
+@@ -898,7 +901,11 @@ axp8xx_regnode_set_voltage(struct regnode *regnode, int min_uvolt,
+ 
+ 	axp8xx_write(sc->base_dev, sc->def->voltage_reg, val);
+ 
+-	*udelay = 0;
++	/*
++	 * The rail ramps after the write returns, and the caller may raise a
++	 * clock that needs the new voltage right away.
++	 */
++	*udelay = AXP_VOLTAGE_SETTLE_US;
+ 
+ 	return (0);
+ }

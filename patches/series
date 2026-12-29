@@ -139,3 +139,4 @@
 0164-NextBSD-axp81x-keep-voltages-that-are-in-range.patch
 0165-NextBSD-axp81x-let-the-interrupt-handler-sleep.patch
 0166-NextBSD-axp81x-do-not-read-past-the-regulator-table.patch
+0180-NextBSD-axp81x-let-a-rail-settle-after-a-voltage-cha.patch
