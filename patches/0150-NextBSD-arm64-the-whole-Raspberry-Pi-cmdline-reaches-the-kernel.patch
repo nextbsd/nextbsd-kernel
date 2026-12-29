@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:00:00 +0100
+Subject: [PATCH] NextBSD: arm64: the whole Raspberry Pi cmdline reaches the
+ kernel
+
+The kernel copied /chosen/bootargs into a 512-byte buffer. On a Raspberry
+Pi the firmware puts about 360 bytes of its own Linux parameters in front
+of cmdline.txt, so only some 150 bytes were left for ours, and the rest
+was cut off silently. Measured on a Pi 5: with
+"hw.usb.no_boot_wait=1" at the end of a 151-byte cmdline.txt, kenv showed
+hw.usb.no_boot_wai="1" and the tunable had no effect.
+
+The buffer is now 2048 bytes, Linux's arm64 COMMAND_LINE_SIZE.
+---
+diff --git a/sys/arm64/arm64/machdep_boot.c b/sys/arm64/arm64/machdep_boot.c
+--- a/sys/arm64/arm64/machdep_boot.c
++++ b/sys/arm64/arm64/machdep_boot.c
+@@ -60,7 +60,14 @@
+ static char static_kenv[4096];
+ 
+ #define	CMDLINE_GUARD "FreeBSD:"
+-#define	LBABI_MAX_COMMAND_LINE 512
++/*
++ * NextBSD: Linux's arm64 COMMAND_LINE_SIZE. A Raspberry Pi's firmware puts
++ * about 360 bytes of its own Linux parameters in front of cmdline.txt, so at
++ * 512 only some 150 bytes were left for ours, and anything past them was cut
++ * off without a word: the last tunable lost its "=value" and became "1", or
++ * vanished.
++ */
++#define	LBABI_MAX_COMMAND_LINE 2048
+ static char linux_command_line[LBABI_MAX_COMMAND_LINE + 1];
+ #endif
+ 
