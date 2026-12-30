@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:30 +0100
+Subject: [PATCH] NextBSD: axp81x: let the interrupt handler sleep
+
+The handler talks to the PMIC over RSB, which sleeps. Reduced form of
+FreeBSD main 732778856725, which also makes the interrupt exclusive.
+---
+ sys/arm/allwinner/axp81x.c |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/sys/arm/allwinner/axp81x.c b/sys/arm/allwinner/axp81x.c
+index b2277c83..e62016fe 100644
+--- a/sys/arm/allwinner/axp81x.c
++++ b/sys/arm/allwinner/axp81x.c
+@@ -1616,7 +1616,8 @@ axp8xx_attach(device_t dev)
+ 	axp8xx_write(dev, AXP_IRQEN6, 0);
+ 
+ 	/* Install interrupt handler */
+-	error = bus_setup_intr(dev, sc->res, INTR_TYPE_MISC | INTR_MPSAFE,
++	error = bus_setup_intr(dev, sc->res,
++	    INTR_TYPE_MISC | INTR_MPSAFE | INTR_SLEEPABLE,
+ 	    NULL, axp8xx_intr, dev, &sc->ih);
+ 	if (error != 0) {
+ 		device_printf(dev, "cannot setup interrupt handler\n");

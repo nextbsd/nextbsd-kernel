@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:29 +0100
+Subject: [PATCH] NextBSD: aw_r_intc leaves two-cell nodes to aw_nmi
+
+The device trees built into U-Boot describe R_INTC with two interrupt
+cells. aw_r_intc claimed the node before aw_nmi could, then rejected
+every specifier, so the AXP803 PMIC got no interrupt and did not attach.
+Claim only three-cell nodes.
+---
+ sys/arm/allwinner/aw_r_intc.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/sys/arm/allwinner/aw_r_intc.c b/sys/arm/allwinner/aw_r_intc.c
+index 6a2629a3..2b1be2bd 100644
+--- a/sys/arm/allwinner/aw_r_intc.c
++++ b/sys/arm/allwinner/aw_r_intc.c
+@@ -56,6 +56,7 @@ static struct ofw_compat_data compat_data[] = {
+ static int
+ aw_r_intc_gicp_probe(device_t dev)
+ {
++	pcell_t ncells;
+ 
+ 	if (!ofw_bus_status_okay(dev))
+ 		return (ENXIO);
+@@ -63,6 +64,12 @@ aw_r_intc_gicp_probe(device_t dev)
+ 	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0)
+ 		return (ENXIO);
+ 
++	/* The two-cell binding only describes the NMI, which aw_nmi drives. */
++	if (OF_getencprop(ofw_bus_get_node(dev), "#interrupt-cells", &ncells,
++	    sizeof(ncells)) != sizeof(ncells) || ncells != 3) {
++		return (ENXIO);
++	}
++
+ 	device_set_desc(dev, "Allwinner R INTC");
+ 	return (BUS_PROBE_DEFAULT);
+ }
