@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:31 +0100
+Subject: [PATCH] NextBSD: audio_soc: honor the format property
+
+OF_getprop() returns the property length, not 0, so the format of a
+sound card was ignored.
+---
+ sys/dev/sound/fdt/audio_soc.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sys/dev/sound/fdt/audio_soc.c b/sys/dev/sound/fdt/audio_soc.c
+index 77e28b29..d8d7f7a7 100644
+--- a/sys/dev/sound/fdt/audio_soc.c
++++ b/sys/dev/sound/fdt/audio_soc.c
+@@ -494,7 +494,7 @@ audio_soc_attach(device_t dev)
+ 	ret = OF_getprop(sc->link,
+ 	    audio_soc_link_name(sc, "format", prop, sizeof(prop)),
+ 	    tmp, sizeof(tmp));
+-	if (ret == 0) {
++	if (ret > 0) {
+ 		for (i = 0; i < nitems(ausoc_dai_formats); i++) {
+ 			if (strcmp(tmp, ausoc_dai_formats[i].name) == 0) {
+ 				fmt = ausoc_dai_formats[i].fmt;

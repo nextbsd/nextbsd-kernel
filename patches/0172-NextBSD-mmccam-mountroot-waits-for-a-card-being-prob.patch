@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:32 +0100
+Subject: [PATCH] NextBSD: mmccam: mountroot waits for a card being
+ probed
+
+Card detect starts the probe after the bus scan has released its root
+hold, so only the mountroot timeout kept the root SD card from being
+missed. Hold the root mount during the probe and the disk setup.
+---
+ sys/cam/mmc/mmc_da.c  | 3 +++
+ sys/cam/mmc/mmc_xpt.c | 8 ++++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/sys/cam/mmc/mmc_da.c b/sys/cam/mmc/mmc_da.c
+index b7b49ee8..65d591a7 100644
+--- a/sys/cam/mmc/mmc_da.c
++++ b/sys/cam/mmc/mmc_da.c
+@@ -860,6 +860,8 @@ sddaregister(struct cam_periph *periph, void *arg)
+ 
+ 	xpt_schedule(periph, CAM_PRIORITY_XPT);
+ 	TASK_INIT(&softc->start_init_task, 0, sdda_start_init_task, periph);
++	/* The disk does not exist until the task has run. */
++	cam_periph_hold_boot(periph);
+ 	taskqueue_enqueue(taskqueue_thread, &softc->start_init_task);
+ 
+ 	return (CAM_REQ_CMP);
+@@ -1923,6 +1925,7 @@ sdda_start_init_task(void *context, int pending)
+ 	cam_periph_lock(periph);
+ 	cam_periph_hold(periph, PRIBIO|PCATCH);
+ 	sdda_start_init(context, new_ccb);
++	cam_periph_release_boot(periph);
+ 	cam_periph_unhold(periph);
+ 	cam_periph_unlock(periph);
+ 	xpt_free_ccb(new_ccb);
+diff --git a/sys/cam/mmc/mmc_xpt.c b/sys/cam/mmc/mmc_xpt.c
+index 248adba2..86e865c0 100644
+--- a/sys/cam/mmc/mmc_xpt.c
++++ b/sys/cam/mmc/mmc_xpt.c
+@@ -559,6 +559,12 @@ mmcprobe_register(struct cam_periph *periph, void *arg)
+ 	else
+ 		PROBE_SET_ACTION(softc, PROBE_IDENTIFY);
+ 
++	/*
++	 * Card detect starts the probe long after the bus scan has released
++	 * its root hold, so mountroot has to be told to wait for it.
++	 */
++	cam_periph_hold_boot(periph);
++
+ 	/* This will kick the ball */
+ 	xpt_schedule(periph, CAM_PRIORITY_XPT);
+ 
+@@ -865,6 +871,8 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
+ 
+ static void mmcprobe_cleanup(struct cam_periph *periph)
+ {
++
++	cam_periph_release_boot(periph);
+ 	free(periph->softc, M_CAMXPT);
+ }
+ 

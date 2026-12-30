@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:30 +0100
+Subject: [PATCH] NextBSD: audio_soc: read the dai-link node of a sound
+ card
+
+Current device trees put the CPU and codec link of a simple-audio-card
+into a dai-link subnode with unprefixed property names, so the card
+reported "cpu node is missing" and there was no sound device.
+---
+ sys/dev/sound/fdt/audio_soc.c |   79 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 68 insertions(+), 11 deletions(-)
+
+diff --git a/sys/dev/sound/fdt/audio_soc.c b/sys/dev/sound/fdt/audio_soc.c
+index 9cd91300..f506a8a6 100644
+--- a/sys/dev/sound/fdt/audio_soc.c
++++ b/sys/dev/sound/fdt/audio_soc.c
+@@ -63,6 +63,9 @@ struct audio_soc_softc {
+ 	 */
+ 	struct snddev_info	info;
+ 	device_t		dev;
++	/* Node and property prefix of the CPU/codec link. */
++	phandle_t		link;
++	const char		*prefix;
+ 	char			*name;
+ 	struct intr_config_hook init_hook;
+ 	device_t		cpu_dev;
+@@ -131,6 +134,47 @@ audio_soc_reverse_clocks(uint32_t format)
+ 	return AUDIO_DAI_FORMAT(fmt, pol, clk);
+ }
+ 
++/*
++ * The simple-audio-card binding describes the CPU/codec link either directly
++ * in the card node, with prefixed names, or in a "dai-link" subnode without
++ * the prefix.  Current A64 device trees use the latter.
++ */
++static void
++audio_soc_find_link(struct audio_soc_softc *sc, phandle_t node)
++{
++	static const char dai_link[] = "simple-audio-card,dai-link";
++	phandle_t child;
++	char *name;
++	bool found;
++
++	/* TODO: handle more than the first link */
++	for (child = OF_child(node); child != 0; child = OF_peer(child)) {
++		if (OF_getprop_alloc(child, "name", (void **)&name) == -1) {
++			continue;
++		}
++		/* The node name carries a unit address such as "@0" */
++		found = strncmp(name, dai_link, strlen(dai_link)) == 0;
++		OF_prop_free(name);
++		if (found) {
++			sc->link = child;
++			sc->prefix = "";
++			return;
++		}
++	}
++
++	sc->link = node;
++	sc->prefix = "simple-audio-card,";
++}
++
++static const char *
++audio_soc_link_name(struct audio_soc_softc *sc, const char *name, char *buf,
++    size_t len)
++{
++
++	snprintf(buf, len, "%s%s", sc->prefix, name);
++	return (buf);
++}
++
+ static uint32_t
+ audio_soc_chan_setblocksize(kobj_t obj, void *data, uint32_t blocksz)
+ {
+@@ -317,6 +361,7 @@ audio_soc_init(void *arg)
+ 	device_t daidev, auxdev;
+ 	uint32_t xref;
+ 	uint32_t *aux_devs;
++	char prop[64];
+ 	int ncells, i;
+ 	struct audio_soc_aux_node *aux_node;
+ 
+@@ -324,8 +369,8 @@ audio_soc_init(void *arg)
+ 	config_intrhook_disestablish(&sc->init_hook);
+ 
+ 	node = ofw_bus_get_node(sc->dev);
+-	/* TODO: handle multi-link nodes */
+-	child = ofw_bus_find_child(node, "simple-audio-card,cpu");
++	child = ofw_bus_find_child(sc->link,
++	    audio_soc_link_name(sc, "cpu", prop, sizeof(prop)));
+ 	if (child == 0) {
+ 		device_printf(sc->dev, "cpu node is missing\n");
+ 		return;
+@@ -341,7 +386,8 @@ audio_soc_init(void *arg)
+ 	}
+ 	sc->cpu_dev = daidev;
+ 
+-	child = ofw_bus_find_child(node, "simple-audio-card,codec");
++	child = ofw_bus_find_child(sc->link,
++	    audio_soc_link_name(sc, "codec", prop, sizeof(prop)));
+ 	if (child == 0) {
+ 		device_printf(sc->dev, "codec node is missing\n");
+ 		return;
+@@ -425,7 +471,7 @@ audio_soc_attach(device_t dev)
+ 	phandle_t node, cpu_child;
+ 	uint32_t xref;
+ 	int i, ret;
+-	char tmp[32];
++	char tmp[32], prop[64];
+ 	unsigned int fmt, pol, clk;
+ 	bool frame_master, bitclock_master;
+ 
+@@ -444,8 +490,11 @@ audio_soc_attach(device_t dev)
+ 		OF_prop_free(name);
+ 
+ 	SLIST_INIT(&sc->aux_devs);
++	audio_soc_find_link(sc, node);
+ 
+-	ret = OF_getprop(node, "simple-audio-card,format", tmp, sizeof(tmp));
++	ret = OF_getprop(sc->link,
++	    audio_soc_link_name(sc, "format", prop, sizeof(prop)),
++	    tmp, sizeof(tmp));
+ 	if (ret == 0) {
+ 		for (i = 0; i < nitems(ausoc_dai_formats); i++) {
+ 			if (strcmp(tmp, ausoc_dai_formats[i].name) == 0) {
+@@ -458,19 +507,25 @@ audio_soc_attach(device_t dev)
+ 	} else
+ 		fmt = AUDIO_DAI_FORMAT_I2S;
+ 
+-	if (OF_getencprop(node, "simple-audio-card,mclk-fs",
++	if (OF_getencprop(sc->link,
++	    audio_soc_link_name(sc, "mclk-fs", prop, sizeof(prop)),
+ 	    &sc->link_mclk_fs, sizeof(sc->link_mclk_fs)) <= 0)
+ 		sc->link_mclk_fs = 0;
+ 
+ 	/* Unless specified otherwise, CPU node is the master */
+ 	frame_master = bitclock_master = true;
+ 
+-	cpu_child = ofw_bus_find_child(node, "simple-audio-card,cpu");
++	cpu_child = ofw_bus_find_child(sc->link,
++	    audio_soc_link_name(sc, "cpu", prop, sizeof(prop)));
+ 
+-	if ((OF_getencprop(node, "simple-audio-card,frame-master", &xref, sizeof(xref))) > 0)
++	if ((OF_getencprop(sc->link,
++	    audio_soc_link_name(sc, "frame-master", prop, sizeof(prop)),
++	    &xref, sizeof(xref))) > 0)
+ 		frame_master = cpu_child == OF_node_from_xref(xref);
+ 
+-	if ((OF_getencprop(node, "simple-audio-card,bitclock-master", &xref, sizeof(xref))) > 0)
++	if ((OF_getencprop(sc->link,
++	    audio_soc_link_name(sc, "bitclock-master", prop, sizeof(prop)),
++	    &xref, sizeof(xref))) > 0)
+ 		bitclock_master = cpu_child == OF_node_from_xref(xref);
+ 
+ 	if (frame_master) {
+@@ -481,8 +536,10 @@ audio_soc_attach(device_t dev)
+ 		    AUDIO_DAI_CLOCK_CBM_CFS : AUDIO_DAI_CLOCK_CBS_CFS;
+ 	}
+ 
+-	bool bitclock_inversion = OF_hasprop(node, "simple-audio-card,bitclock-inversion");
+-	bool frame_inversion = OF_hasprop(node, "simple-audio-card,frame-inversion");
++	bool bitclock_inversion = OF_hasprop(sc->link,
++	    audio_soc_link_name(sc, "bitclock-inversion", prop, sizeof(prop)));
++	bool frame_inversion = OF_hasprop(sc->link,
++	    audio_soc_link_name(sc, "frame-inversion", prop, sizeof(prop)));
+ 	if (bitclock_inversion) {
+ 		pol = frame_inversion ?
+ 		    AUDIO_DAI_POLARITY_IB_IF : AUDIO_DAI_POLARITY_IB_NF;
