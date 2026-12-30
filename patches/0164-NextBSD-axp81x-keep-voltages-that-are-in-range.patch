@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:30 +0100
+Subject: [PATCH] NextBSD: axp81x: keep voltages that are in range
+
+Attach programmed every regulator to its minimum, which drops vdd-cpux
+to 1.04 V while the CPU runs at 816 MHz and needs 1.10 V. Only change
+voltages that are out of range, read single-range rails too, and do not
+delay for an uninitialized time when setting a voltage fails. Reduced
+form of FreeBSD main 7ea71c136c20 and 5ca038636a54.
+---
+ sys/arm/allwinner/axp81x.c | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/sys/arm/allwinner/axp81x.c b/sys/arm/allwinner/axp81x.c
+index 90bfde40..b2277c83 100644
+--- a/sys/arm/allwinner/axp81x.c
++++ b/sys/arm/allwinner/axp81x.c
+@@ -707,6 +707,7 @@ struct axp8xx_softc {
+ #define	AXP_UNLOCK(sc)	mtx_unlock(&(sc)->mtx)
+ static int axp8xx_regnode_set_voltage(struct regnode *regnode, int min_uvolt,
+     int max_uvolt, int *udelay);
++static int axp8xx_regnode_get_voltage(struct regnode *regnode, int *uvolt);
+ 
+ static int
+ axp8xx_read(device_t dev, uint8_t reg, uint8_t *data, uint8_t size)
+@@ -754,21 +755,36 @@ static int
+ axp8xx_regnode_init(struct regnode *regnode)
+ {
+ 	struct regnode_std_param *param;
+-	int rv, udelay;
++	int rv, udelay, uvolt;
+ 
+ 	param = regnode_get_stdparam(regnode);
+ 	if (param->min_uvolt == 0)
+ 		return (0);
+ 
+-	/* 
++	/*
++	 * Rewriting a valid voltage set by the firmware can undervolt a rail
++	 * that is in use.  Switches have no voltage to read.
++	 */
++	rv = axp8xx_regnode_get_voltage(regnode, &uvolt);
++	if (rv == 0 && uvolt >= param->min_uvolt &&
++	    uvolt <= param->max_uvolt) {
++		return (0);
++	}
++	if (rv != 0 && rv != ENXIO) {
++		return (rv);
++	}
++
++	/*
+ 	 * Set the regulator at the correct voltage
+ 	 * Do not enable it, this is will be done either by a
+ 	 * consumer or by regnode_set_constraint if boot_on is true
+ 	 */
+ 	rv = axp8xx_regnode_set_voltage(regnode, param->min_uvolt,
+ 	    param->max_uvolt, &udelay);
+-	if (rv != 0)
++	/* udelay is only set when a voltage was written. */
++	if (rv == 0) {
+ 		DELAY(udelay);
++	}
+ 
+ 	return (rv);
+ }
+@@ -895,8 +911,9 @@ axp8xx_regnode_get_voltage(struct regnode *regnode, int *uvolt)
+ 
+ 	sc = regnode_get_softc(regnode);
+ 
+-	if (!sc->def->voltage_step1 || !sc->def->voltage_step2)
++	if (!sc->def->voltage_step1) {
+ 		return (ENXIO);
++	}
+ 
+ 	axp8xx_read(sc->base_dev, sc->def->voltage_reg, &val, 1);
+ 	axp8xx_regnode_reg_to_voltage(sc, val & AXP_VOLTCTL_MASK, uvolt);

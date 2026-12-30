@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Emmanuel Vadot <manu@FreeBSD.org>
+Date: Fri, 13 Nov 2026 06:35:25 +0000
+Subject: [PATCH] NextBSD: axp81x: fix the DCDC5 voltage steps
+
+The first DCDC5 range has 32 steps, not 42. A request for 1.36 V, the
+DRAM rail of the Pine64, was encoded as code 49, which the chip reads as
+1.46 V. FreeBSD main 486633127e37.
+---
+ sys/arm/allwinner/axp81x.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sys/arm/allwinner/axp81x.c b/sys/arm/allwinner/axp81x.c
+index 71f0c815..90bfde40 100644
+--- a/sys/arm/allwinner/axp81x.c
++++ b/sys/arm/allwinner/axp81x.c
+@@ -358,7 +358,7 @@ static struct axp8xx_regdef axp8xx_common_regdefs[] = {
+ 		.voltage_min = 800,
+ 		.voltage_max = 1840,
+ 		.voltage_step1 = 10,
+-		.voltage_nstep1 = 42,
++		.voltage_nstep1 = 32,
+ 		.voltage_step2 = 20,
+ 		.voltage_nstep2 = 36,
+ 	},
