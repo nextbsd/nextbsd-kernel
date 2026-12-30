@@ -155,3 +155,4 @@
 0181-NextBSD-cpufreq_dt-back-out-with-the-saved-voltage-a.patch
 0182-NextBSD-axp81x-leave-the-second-phase-of-a-combined-.patch
 0188-NextBSD-aw_clk-keep-fixed-factors-out-of-the-registe.patch
+0190-NextBSD-aw_thermal-read-the-A64-sensor-7-degrees-high.patch
