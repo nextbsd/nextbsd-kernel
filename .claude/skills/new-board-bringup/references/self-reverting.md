@@ -54,6 +54,16 @@ Tags: [proven] = used on the board; [design] = not yet run, verify first.
   known-good set.
 - Promote the trial to the real name only from the running, checked system.
 
+### One-shot kernel trial with a watchdog [proven on the Pine A64+ 2026-12-30]
+- `boot.scr.uimg` (tried before `boot.scr`): if a marker file is there, remove it, check it is
+  gone, arm the watchdog, load the trial kernel from its own file and `booti`; if the load
+  fails, `sleep 30` so the watchdog resets. Without the marker the script just returns and
+  distro boot goes on to the untouched `boot.scr`. Prove the net with the trial file missing.
+- A loader without the `wdt` command: A64 `mw.l 0x01c20cb4 1; mw.l 0x01c20cb8 0xb1;
+  mw.l 0x01c20cb0 0x14af` (16 s, whole system).
+- The kernel's `aw_wdog` disarms it at attach: only the early boot is covered. Add
+  `debug.debugger_on_panic=0` to the trial arguments so a panic returns to the proven kernel.
+
 ### Boot loader [proven on the Pine A64+ 2026-12-30]
 - The proven SPL + U-Boot stay at their place on the card. Try a new U-Boot proper by
   chainloading it from the boot partition with the marker mechanism above, never by
