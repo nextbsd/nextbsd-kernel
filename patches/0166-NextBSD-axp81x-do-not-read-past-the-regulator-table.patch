@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:30 +0100
+Subject: [PATCH] NextBSD: axp81x: do not read past the regulator table
+
+The attach loop read one entry past the common regulator table instead
+of the first chip specific one, so dc1sw, the Ethernet PHY supply, was
+never registered and undefined data was used as a node name.
+---
+ sys/arm/allwinner/axp81x.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sys/arm/allwinner/axp81x.c b/sys/arm/allwinner/axp81x.c
+index be4825ee..c505a05c 100644
+--- a/sys/arm/allwinner/axp81x.c
++++ b/sys/arm/allwinner/axp81x.c
+@@ -1525,7 +1525,7 @@ axp8xx_attach(device_t dev)
+ 			char *regname;
+ 			struct axp8xx_regdef *regdef;
+ 
+-			if (i <= nitems(axp8xx_common_regdefs)) {
++			if (i < nitems(axp8xx_common_regdefs)) {
+ 				regname = axp8xx_common_regdefs[i].name;
+ 				regdef = &axp8xx_common_regdefs[i];
+ 			} else {
