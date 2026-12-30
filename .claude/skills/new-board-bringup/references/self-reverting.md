@@ -54,17 +54,47 @@ Tags: [proven] = used on the board; [design] = not yet run, verify first.
   known-good set.
 - Promote the trial to the real name only from the running, checked system.
 
-### Boot loader [design]
+### Boot loader [proven on the Pine A64+ 2026-12-30]
 - The proven SPL + U-Boot stay at their place on the card. Try a new U-Boot proper by
-  chainloading it from the boot partition with the marker mechanism above (load it to its
-  link address and `go`, or as a FIT/legacy image), never by overwriting the proven one first.
+  chainloading it from the boot partition with the marker mechanism above, never by
+  overwriting the proven one first.
+- How to chainload on arm64 (worked: QEMU virt at EL2, U-Boot 2026.10 starting a second
+  U-Boot linked at 0x4a000000):
+  - Use `booti`, not `go`. `booti` stops devices and switches caches and MMU off before the
+    jump, the state U-Boot proper expects from TF-A. `go` jumps with the MMU on and the old
+    page tables at the top of RAM, where the new U-Boot relocates itself; `dcache off` would
+    be needed first and CONFIG_CMD_CACHE is often not built (it is not in our sunxi config).
+    TF-A is not involved: the running U-Boot is already at EL2 and stays there.
+  - `booti` wants a Linux arm64 Image header. Put 64 bytes in front of `u-boot.bin` (the one
+    with the device tree appended) with a text offset that places the header right below
+    CONFIG_TEXT_BASE, since U-Boot is not position independent. Tool:
+    `scripts/mk-trial-image.py u-boot.bin TEXT_BASE RAM_BASE out`.
+    Then `load ... ${kernel_addr_r} u-boot-trial.img; booti ${kernel_addr_r} - ${fdtcontroladdr}`.
+  - `bootm` with a legacy image marked as a Linux kernel does NOT work: "Bad Linux ARM64 Image
+    magic", and it then RESETS the board.
+  - The trial starts on hardware the first U-Boot already set up (display link up, USB was
+    started), so it is like a warm reset: it proves "does not hang, boots the OS", not the
+    cold-boot picture.
+- `fatrm` exists when CONFIG_FAT_WRITE is on (ENV_IS_IN_FAT selects it; check with
+  `strings loader.bin | grep -x fatrm`). After `fatrm`, test that the marker is really gone
+  and start nothing if it is not (a marker that cannot be removed would repeat the trial on
+  every boot). Marker logic tested in the U-Boot sandbox on a FAT image, four cases.
+- A new boot script does not have to replace `boot.scr`: distro boot tries `boot.scr.uimg`
+  first and goes on to `boot.scr` when that script fails ("SCRIPT FAILED: continuing...").
+  Install the new script under that name and keep the proven `boot.scr`.
 - Only what cannot be chainloaded (SPL, DRAM init, TF-A) is written directly, alone, with every
   other change left out, and only after a config diff against the proven build in which each
   changed option is justified. One change per write.
-- If the SoC has a USB boot mode (Allwinner FEL, Rockchip MaskROM, i.MX SDP), test a new boot
-  loader by loading it into RAM over USB first: nothing on the card changes.
-- Console options are a known way to hang early (console in env, silent console, input from a
-  device that is not started yet): test them in the sandbox build and by chainload.
+- USB boot mode (Allwinner FEL, Rockchip MaskROM, i.MX SDP) loads a boot loader into RAM and
+  changes nothing on the card, but is rarely hands-free: an Allwinner boot ROM enters FEL only
+  when it finds no bootable card (or a FEL key), so the card has to come out, and the Pine
+  A64+ needs a USB A-to-A cable on its upper USB port (unverified). Chainloading is the
+  better net when a proven loader is already on the card.
+- Console options are a known way to hang early. Proven case: CONFIG_SYS_CONSOLE_IS_IN_ENV
+  off with CONFIG_CONSOLE_MUX on writes through a NULL table in `console_init_r`
+  (U-Boot 2026.10); the sandbox build crashes with SIGSEGV at that line, the A64 hung right
+  after "Err:". Build the sandbox with the same console options BEFORE any board test:
+  `make sandbox_defconfig` + fragment, `NO_SDL=1`, run `./u-boot -T` under `script` for a tty.
 
 ### Display mode, X or desktop configuration, network settings [proven pattern, write it per case]
 - Start a timer that restores the previous state, then apply the change, then cancel the timer
