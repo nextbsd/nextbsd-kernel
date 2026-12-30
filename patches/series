@@ -144,6 +144,8 @@
 0168-NextBSD-audio_soc-honor-the-format-property.patch
 0169-NextBSD-allwinner-codecs-accept-set_sysclk.patch
 0171-NextBSD-awg-attaches-only-the-PHY-the-device-tree-na.patch
+0172-NextBSD-mmccam-mountroot-waits-for-a-card-being-prob.patch
+0173-NextBSD-mmccam-say-why-a-card-did-not-appear.patch
 0179-NextBSD-axp81x-do-not-report-unread-sensors.patch
 0180-NextBSD-axp81x-let-a-rail-settle-after-a-voltage-cha.patch
 0181-NextBSD-cpufreq_dt-back-out-with-the-saved-voltage-a.patch
