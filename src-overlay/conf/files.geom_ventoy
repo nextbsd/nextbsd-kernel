@@ -1,0 +1,7 @@
+# NextBSD GEOM_VENTOY -- the live ISO booted from a Ventoy stick, as the
+# provider ventoy/IMAGE. `standard` (always compiled), and inert unless the
+# loader preloaded a map that Ventoy filled in; see the source. It can't be a
+# kext: the live root is on that provider. Source is laid into /usr/src/sys by
+# the overlay cp in ci/prepare-src.sh, which also appends this fragment (same
+# rule as vfs_pivot).
+geom/ventoy/g_ventoy.c		standard

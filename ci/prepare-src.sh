@@ -285,6 +285,12 @@ cat "$REPO/src-overlay/conf/files.vfs_pivot" >> "$SRC/sys/conf/files"
 test -f "$SRC/sys/kern/vfs_pivot.c"
 echo "==> vfs.pivot wired: $(grep -c 'kern/vfs_pivot.c' "$SRC/sys/conf/files") entry; source present"
 
+# Booting the live ISO from a Ventoy stick: a GEOM class that is inert unless
+# the loader preloaded a map that Ventoy filled in.
+cat "$REPO/src-overlay/conf/files.geom_ventoy" >> "$SRC/sys/conf/files"
+test -f "$SRC/sys/geom/ventoy/g_ventoy.c"
+echo "==> geom_ventoy wired: $(grep -c 'geom/ventoy/g_ventoy.c' "$SRC/sys/conf/files") entry; source present"
+
 # Darwin kernel events (PF_SYSTEM / SYSPROTO_EVENT, #293). The domain and its
 # EVENTHANDLER subscribers self-register (DOMAIN_SET + EVENTHANDLER_DEFINE, no
 # base patch) and deliver nothing until a socket sets a filter.

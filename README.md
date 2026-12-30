@@ -39,6 +39,16 @@ its symbols and its arch assembly, for NEXTBSD and NEXTBSD-RPI5). The PR smoke
 tests boot each arch and run `ci/zfs-smoke.sh` on the image: a file-backed
 pool, a dataset with a write and a snapshot, export, import, scrub.
 
+## Booting the live ISO from Ventoy
+
+A Ventoy stick boots the ISO as a file, which the kernel can't see by itself.
+The `VENTOY` GEOM class (`src-overlay/sys/geom/ventoy/g_ventoy.c`) publishes
+that file as the read-only disk `/dev/ventoy/IMAGE`, and the live init finds
+the `NEXTBSD` volume on it. It needs the ISO to carry an empty map at
+`/boot/kernel/geom_ventoy.ko`, preloaded as type `ventoy_map`, which Ventoy
+fills in; nextbsd's `build.sh` makes it. Without a filled map the class does
+nothing.
+
 ## Source preparation
 
 `ci/prepare-src.sh <target> <target_arch> <nextbsd-userland checkout> [srcdir]`
