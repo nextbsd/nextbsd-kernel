@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:00:04 +0100
+Subject: [PATCH] NextBSD: cpufreq_dt: back out with the saved voltage
+ and frequency
+
+The operating point used by both error paths was only looked up when
+reading the regulator failed, so a failed frequency change restored the
+voltage or clock from an uninitialized pointer. Restore the values read
+before the change instead.
+---
+ sys/dev/cpufreq/cpufreq_dt.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/sys/dev/cpufreq/cpufreq_dt.c b/sys/dev/cpufreq/cpufreq_dt.c
+index b212b08e..81e61225 100644
+--- a/sys/dev/cpufreq/cpufreq_dt.c
++++ b/sys/dev/cpufreq/cpufreq_dt.c
+@@ -235,11 +235,15 @@ cpufreq_dt_set(device_t dev, const struct cf_setting *set)
+ 	error = clk_set_freq(sc->clk, opp->freq, CLK_SET_ROUND_DOWN);
+ 	if (error != 0) {
+ 		DPRINTF(dev, "Failed, backout\n");
+-		/* Restore previous voltage (best effort) */
+-		if (CPUFREQ_DT_HAVE_REGULATOR(sc))
++		/*
++		 * Restore previous voltage (best effort).  Use the value
++		 * read above: the old operating point is only looked up
++		 * when the regulator cannot be read.
++		 */
++		if (CPUFREQ_DT_HAVE_REGULATOR(sc)) {
+ 			error = regulator_set_voltage(sc->reg,
+-			    copp->uvolt_min,
+-			    copp->uvolt_max);
++			    uvolt, uvolt);
++		}
+ 		return (ENXIO);
+ 	}
+ 
+@@ -253,7 +257,7 @@ cpufreq_dt_set(device_t dev, const struct cf_setting *set)
+ 			DPRINTF(dev, "Failed to switch regulator to %d\n",
+ 			    opp->uvolt_target);
+ 			/* Restore previous CPU frequency (best effort) */
+-			(void)clk_set_freq(sc->clk, copp->freq, 0);
++			(void)clk_set_freq(sc->clk, freq, 0);
+ 			return (ENXIO);
+ 		}
+ 	}

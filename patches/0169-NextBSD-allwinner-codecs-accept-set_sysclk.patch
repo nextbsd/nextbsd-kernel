@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:31 +0100
+Subject: [PATCH] NextBSD: allwinner codecs accept set_sysclk
+
+The sound card sets the system clock on every node, so each rate change
+logged "failed to set sysclk" for the codecs, which are clocked by the
+CPU DAI.
+---
+ sys/arm/allwinner/a33_codec.c             | 9 +++++++++
+ sys/arm/allwinner/a64/sun50i_a64_acodec.c | 9 +++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/sys/arm/allwinner/a33_codec.c b/sys/arm/allwinner/a33_codec.c
+index 4bf2863b..9ffc2ed1 100644
+--- a/sys/arm/allwinner/a33_codec.c
++++ b/sys/arm/allwinner/a33_codec.c
+@@ -368,6 +368,14 @@ sun8i_codec_dai_init(device_t dev, uint32_t format)
+ 	return (0);
+ }
+ 
++static int
++sun8i_codec_dai_set_sysclk(device_t dev, uint32_t rate, int dai_dir)
++{
++
++	/* Clocked by the CPU DAI, but the sound card asks every node */
++	return (0);
++}
++
+ static int
+ sun8i_codec_dai_trigger(device_t dev, int go, int pcm_dir)
+ {
+@@ -392,6 +400,7 @@ static device_method_t sun8i_codec_methods[] = {
+ 
+ 	DEVMETHOD(audio_dai_init,	sun8i_codec_dai_init),
+ 	DEVMETHOD(audio_dai_setup_mixer,	sun8i_codec_dai_setup_mixer),
++	DEVMETHOD(audio_dai_set_sysclk,	sun8i_codec_dai_set_sysclk),
+ 	DEVMETHOD(audio_dai_trigger,	sun8i_codec_dai_trigger),
+ 
+ 	DEVMETHOD_END
+diff --git a/sys/arm/allwinner/a64/sun50i_a64_acodec.c b/sys/arm/allwinner/a64/sun50i_a64_acodec.c
+index 93b0328e..a0766948 100644
+--- a/sys/arm/allwinner/a64/sun50i_a64_acodec.c
++++ b/sys/arm/allwinner/a64/sun50i_a64_acodec.c
+@@ -393,6 +393,14 @@ a64codec_dai_init(device_t dev, uint32_t format)
+ 	return (0);
+ }
+ 
++static int
++a64codec_dai_set_sysclk(device_t dev, uint32_t rate, int dai_dir)
++{
++
++	/* Clocked by the CPU DAI, but the sound card asks every node */
++	return (0);
++}
++
+ static int
+ a64codec_dai_trigger(device_t dev, int go, int pcm_dir)
+ {
+@@ -452,6 +460,7 @@ static device_method_t a64codec_methods[] = {
+ 
+ 	DEVMETHOD(audio_dai_init,	a64codec_dai_init),
+ 	DEVMETHOD(audio_dai_setup_mixer,	a64codec_dai_setup_mixer),
++	DEVMETHOD(audio_dai_set_sysclk,	a64codec_dai_set_sysclk),
+ 	DEVMETHOD(audio_dai_trigger,	a64codec_dai_trigger),
+ 
+ 	DEVMETHOD_END

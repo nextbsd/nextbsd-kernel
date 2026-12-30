@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:59:51 +0100
+Subject: [PATCH] NextBSD: axp81x: do not report unread sensors
+
+Without a battery, or when an RSB read fails, the sensor sysctls returned
+uninitialized stack contents. Return ENXIO instead.
+---
+ sys/arm/allwinner/axp81x.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/sys/arm/allwinner/axp81x.c b/sys/arm/allwinner/axp81x.c
+index 9a482986..bd3a5f37 100644
+--- a/sys/arm/allwinner/axp81x.c
++++ b/sys/arm/allwinner/axp81x.c
+@@ -1001,6 +1001,11 @@ axp8xx_sysctl(SYSCTL_HANDLER_ARGS)
+ 	if (found == 0)
+ 		return (ENOENT);
+ 
++	/*
++	 * All readings are non-negative. A read that fails, or a gauge that
++	 * has no valid data, must not report stack contents.
++	 */
++	val = -1;
+ 	switch (sensor) {
+ 	case AXP_SENSOR_ACIN_PRESENT:
+ 		if (axp8xx_read(dev, AXP_POWERSRC, &data, 1) == 0)
+@@ -1078,6 +1083,10 @@ axp8xx_sysctl(SYSCTL_HANDLER_ARGS)
+ 		break;
+ 	}
+ 
++	if (val < 0) {
++		return (ENXIO);
++	}
++
+ 	return sysctl_handle_opaque(oidp, &val, sizeof(val), req);
+ }
+ 
