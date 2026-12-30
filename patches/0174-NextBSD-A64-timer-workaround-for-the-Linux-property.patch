@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:32 +0100
+Subject: [PATCH] NextBSD: A64 timer workaround for the Linux property
+
+Current device trees from Linux and U-Boot mark the unstable counter
+with allwinner,erratum-unknown1, so the workaround only ran after an
+overlay or a boot script added the FreeBSD property.
+---
+ sys/arm/arm/generic_timer.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/sys/arm/arm/generic_timer.c b/sys/arm/arm/generic_timer.c
+index 43e5d8b5..1ccaa265 100644
+--- a/sys/arm/arm/generic_timer.c
++++ b/sys/arm/arm/generic_timer.c
+@@ -675,7 +675,9 @@ arm_tmr_attach(device_t dev)
+ 		if (error > 0)
+ 			sc->clkfreq = clock;
+ 
+-		if (OF_hasprop(node, "allwinner,sun50i-a64-unstable-timer")) {
++		/* Mainline Linux device trees name the A64 erratum differently. */
++		if (OF_hasprop(node, "allwinner,sun50i-a64-unstable-timer") ||
++		    OF_hasprop(node, "allwinner,erratum-unknown1")) {
+ 			sc->get_cntxct = &get_cntxct_a64_unstable;
+ 			if (bootverbose)
+ 				device_printf(dev,
