@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:00:05 +0100
+Subject: [PATCH] NextBSD: mmccam: show how far finding the SD card got
+
+A missing root card left no trace of whether card detect fired or which
+command failed first. Say both on verbose boots.
+---
+ sys/arm/allwinner/aw_mmc.c | 8 ++++++++
+ sys/cam/mmc/mmc_xpt.c      | 8 ++++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/sys/arm/allwinner/aw_mmc.c b/sys/arm/allwinner/aw_mmc.c
+index a8add957..43582642 100644
+--- a/sys/arm/allwinner/aw_mmc.c
++++ b/sys/arm/allwinner/aw_mmc.c
+@@ -336,6 +336,14 @@ aw_mmc_helper_cd_handler(device_t dev, bool present)
+ 
+ 	sc = device_get_softc(dev);
+ #ifdef MMCCAM
++	/*
++	 * Separates "card detect never fired" from "the probe failed" when the
++	 * root card does not appear.
++	 */
++	if (bootverbose) {
++		device_printf(dev, "card detect: %s\n",
++		    present ? "present" : "absent");
++	}
+ 	mmc_cam_sim_discover(&sc->mmc_sim);
+ #else
+ 	bus_topo_lock();
+diff --git a/sys/cam/mmc/mmc_xpt.c b/sys/cam/mmc/mmc_xpt.c
+index 83b7cc5f..ee28a830 100644
+--- a/sys/cam/mmc/mmc_xpt.c
++++ b/sys/cam/mmc/mmc_xpt.c
+@@ -1089,6 +1089,14 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+ 			CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
+ 				  ("APP_OP_COND: error %d, resp %08x\n",
+ 				   err, mmcio->cmd.resp[0]));
++			/*
++			 * An SD card failing here is reported later as a
++			 * failed MMC_INIT, which hides the first error.
++			 */
++			if (bootverbose) {
++				xpt_print(path, "ACMD41 failed, MMC error %d, "
++				    "trying MMC\n", err);
++			}
+ 			PROBE_SET_ACTION(softc, PROBE_MMC_INIT);
+ 			break;
+ 		}
