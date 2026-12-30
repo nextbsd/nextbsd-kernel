@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:00:00 +0100
+Subject: [PATCH] NextBSD: a display server can take the screen without DRM
+
+Since vt(4) lost its VT and KD mode ioctls, the screen changes hands only
+through DRM master. A display server on a plain framebuffer (scfb on
+simple-framebuffer, as on Allwinner A64) has no DRM device, so it has no
+way to stop the console drawing over it or reading its keystrokes.
+CONS_DISPLAYSERVER on /dev/consolectl counts the open file as one more
+master until it is released or closed.
+---
+ sys/dev/vt/vt_consolectl.c |   37 +++++++++++++++++++++++++++++++++++++
+ sys/sys/consio.h           |    6 ++++++
+ 2 files changed, 43 insertions(+)
+
+diff --git a/sys/dev/vt/vt_consolectl.c b/sys/dev/vt/vt_consolectl.c
+index f25187dc..ab1775f9 100644
+--- a/sys/dev/vt/vt_consolectl.c
++++ b/sys/dev/vt/vt_consolectl.c
+@@ -29,8 +29,11 @@
+  */
+ 
+ #include <sys/param.h>
++#include <sys/conf.h>
+ #include <sys/consio.h>
++#include <sys/eventhandler.h>
+ #include <sys/kernel.h>
++#include <sys/pexpert.h>
+ #include <sys/systm.h>
+ 
+ #include <dev/vt/vt.h>
+@@ -43,10 +46,25 @@ static struct cdevsw consolectl_cdevsw = {
+ 	.d_name		= "consolectl",
+ };
+ 
++/* devfs wants a non-NULL private pointer; a claim has no state of its own. */
++static char consolectl_server;
++
++/*
++ * NextBSD: runs on release, on the last close of the file and when its
++ * holder dies, so a crashed display server cannot keep the screen.
++ */
++static void
++consolectl_server_dtor(void *data __unused)
++{
++
++	EVENTHANDLER_INVOKE(pe_drm_master, NULL, 0);
++}
++
+ static int
+ consolectl_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int flag,
+     struct thread *td)
+ {
++	int error;
+ 
+ 	switch (cmd) {
+ 	case CONS_GETVERS:
+@@ -58,6 +76,25 @@ consolectl_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int flag,
+ 		sysmouse_process_event(mi);
+ 		return (0);
+ 	}
++	/*
++	 * NextBSD (E93, nextbsd/nextbsd#1073): a display server that draws
++	 * into the console framebuffer itself (no DRM driver, so no DRM
++	 * master) takes the screen here. It counts as one more master, so
++	 * text and console keyboard input go off exactly as for a DRM one.
++	 * The claim belongs to this open file, not to a tty, because getty
++	 * revokes the console tty.
++	 */
++	case CONS_DISPLAYSERVER:
++		if (*(int *)data == 0) {
++			devfs_clear_cdevpriv();
++			return (0);
++		}
++		error = devfs_set_cdevpriv(&consolectl_server,
++		    consolectl_server_dtor);
++		if (error == 0) {
++			EVENTHANDLER_INVOKE(pe_drm_master, NULL, 1);
++		}
++		return (error);
+ 	default:
+ #ifdef VT_CONSOLECTL_DEBUG
+ 		printf("consolectl: unknown ioctl: %c:%lx\n",
+diff --git a/sys/sys/consio.h b/sys/sys/consio.h
+index 8904cea6..cfcb8572 100644
+--- a/sys/sys/consio.h
++++ b/sys/sys/consio.h
+@@ -311,6 +311,12 @@ typedef struct term_info term_info_t;
+ #define CONS_GETTERM	_IOWR('c', 112, term_info_t)
+ #define CONS_SETTERM	_IOW('c', 113, term_info_t)
+ 
++/*
++ * NextBSD: on /dev/consolectl, take (1) or give back (0) the screen for a
++ * display server that has no DRM device to be master of.
++ */
++#define CONS_DISPLAYSERVER	_IOW('c', 120, int)
++
+ /*
+  * Vty switching ioctl commands.
+  */
