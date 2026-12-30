@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:31 +0100
+Subject: [PATCH] NextBSD: vt_simplefb skips disabled framebuffer nodes
+
+Firmware can leave one simple-framebuffer node per output and enable
+only the one it drives. The first node was used regardless of its
+status; on Allwinner A64 that is the disabled LCD node, so the console
+came up with resolution 0x0 while HDMI was running.
+---
+ sys/dev/vt/hw/simplefb/simplefb.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/sys/dev/vt/hw/simplefb/simplefb.c b/sys/dev/vt/hw/simplefb/simplefb.c
+index 539def5f..98053365 100644
+--- a/sys/dev/vt/hw/simplefb/simplefb.c
++++ b/sys/dev/vt/hw/simplefb/simplefb.c
+@@ -131,8 +131,11 @@ vt_simplefb_node(phandle_t *nodep)
+ 		return (false);
+ 
+ 	for (node = OF_child(chosen); node != 0; node = OF_peer(node)) {
+-		if (ofw_bus_node_is_compatible(node, "simple-framebuffer"))
++		/* Firmware leaves the nodes of unused outputs disabled. */
++		if (ofw_bus_node_is_compatible(node, "simple-framebuffer") &&
++		    ofw_bus_node_status_okay(node)) {
+ 			break;
++		}
+ 	}
+ 	if (node == 0)
+ 		return (false);
