@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:32 +0100
+Subject: [PATCH] NextBSD: mmccam: say why a card did not appear
+
+A failed probe is not retried and was silent unless CAM debugging was
+on, so a card holding the root file system just never appeared.
+---
+ sys/cam/mmc/mmc_xpt.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/sys/cam/mmc/mmc_xpt.c b/sys/cam/mmc/mmc_xpt.c
+index 86e865c0..83b7cc5f 100644
+--- a/sys/cam/mmc/mmc_xpt.c
++++ b/sys/cam/mmc/mmc_xpt.c
+@@ -881,6 +881,7 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+ {
+ 	mmcprobe_softc *softc;
+ 	struct cam_path *path;
++	probe_action failed_action;
+ 
+ 	int err;
+ 	struct ccb_mmcio *mmcio;
+@@ -890,6 +891,7 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+ 	softc = (mmcprobe_softc *)periph->softc;
+ 	path = done_ccb->ccb_h.path;
+ 	priority = done_ccb->ccb_h.pinfo.priority;
++	failed_action = softc->action;
+ 
+ 	switch (softc->action) {
+ 	case PROBE_RESET:
+@@ -1328,6 +1330,17 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
+ 		panic("default: case in mmc_probe_done()");
+ 	}
+ 
++	/*
++	 * A failed probe is not retried, so without a message a card that
++	 * holds the root file system just never appears.
++	 */
++	if (softc->action == PROBE_INVALID) {
++		xpt_print(path, "probe failed in %s, MMC error %d\n",
++		    probe_action_text[failed_action],
++		    done_ccb->ccb_h.func_code == XPT_MMC_IO ?
++		    done_ccb->mmcio.cmd.error : MMC_ERR_NONE);
++	}
++
+ 	if (softc->action == PROBE_INVALID &&
+ 	  (path->device->flags & CAM_DEV_UNCONFIGURED) == 0) {
+ 		xpt_async(AC_LOST_DEVICE, path, NULL);

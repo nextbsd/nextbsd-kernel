@@ -312,6 +312,8 @@ pe_video_from_fb(PE_Video *v, const struct fb_info *fb)
  * painted and the spinner starts before vt(4) sees the framebuffer. The style
  * is the compiled-in kenv (config/rpi5.env), read at cninit.
  *
+ * vt_simplefb calls it at cninit, for a kernel U-Boot booti started.
+ *
  * virtio_gpu(4) calls it too, for a virtio-gpu VM: the loader asked for
  * graphics and painted the splash through the firmware's blit-only GOP, but
  * had no linear framebuffer to hand over, so its record carries none.

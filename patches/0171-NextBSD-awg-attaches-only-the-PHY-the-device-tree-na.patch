@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:31 +0100
+Subject: [PATCH] NextBSD: awg attaches only the PHY the device tree
+ names
+
+An RTL8211E also answers on the broadcast address 0, so a scan of all
+addresses attached the one chip twice, and isolating the unselected
+instance isolates the chip. Probe the address of the phy-handle node.
+---
+ sys/arm/allwinner/if_awg.c | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/sys/arm/allwinner/if_awg.c b/sys/arm/allwinner/if_awg.c
+index 98e879d2..27f520a7 100644
+--- a/sys/arm/allwinner/if_awg.c
++++ b/sys/arm/allwinner/if_awg.c
+@@ -1921,7 +1921,9 @@ awg_attach(device_t dev)
+ {
+ 	uint8_t eaddr[ETHER_ADDR_LEN];
+ 	struct awg_softc *sc;
+-	int error;
++	phandle_t phy_node;
++	pcell_t phy_addr;
++	int error, phyloc;
+ 
+ 	sc = device_get_softc(dev);
+ 	sc->dev = dev;
+@@ -1978,9 +1980,25 @@ awg_attach(device_t dev)
+ 	if_setcapabilitiesbit(sc->ifp, IFCAP_POLLING, 0);
+ #endif
+ 
++	/*
++	 * Probe only the address the device tree names.  An RTL8211E also
++	 * answers on the broadcast address 0, so a full scan attaches the one
++	 * chip twice, and isolating the unselected instance isolates the chip.
++	 */
++	phyloc = MII_PHY_ANY;
++	phy_node = awg_get_phy_node(dev);
++	if (phy_node != 0) {
++		if (OF_getencprop(phy_node, "reg", &phy_addr,
++		    sizeof(phy_addr)) <= 0) {
++			device_printf(dev, "PHY node has no reg property\n");
++			return (ENXIO);
++		}
++		phyloc = phy_addr;
++	}
++
+ 	/* Attach MII driver */
+ 	error = mii_attach(dev, &sc->miibus, sc->ifp, awg_media_change,
+-	    awg_media_status, BMSR_DEFCAPMASK, MII_PHY_ANY, MII_OFFSET_ANY,
++	    awg_media_status, BMSR_DEFCAPMASK, phyloc, MII_OFFSET_ANY,
+ 	    MIIF_DOPAUSE);
+ 	if (error != 0) {
+ 		device_printf(dev, "cannot attach PHY\n");

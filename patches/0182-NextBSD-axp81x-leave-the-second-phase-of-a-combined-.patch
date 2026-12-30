@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:00:04 +0100
+Subject: [PATCH] NextBSD: axp81x: leave the second phase of a combined
+ rail alone
+
+Where DCDC2 and DCDC3 (or DCDC5 and DCDC6) are tied together, the second
+phase was registered as a rail without a consumer, which regulator(9)
+switches off unless hw.regulator.disable_unused=0 is set. Skip it, as
+Linux does.
+---
+ sys/arm/allwinner/axp81x.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/sys/arm/allwinner/axp81x.c b/sys/arm/allwinner/axp81x.c
+index 3243a7ab..42b7d6ed 100644
+--- a/sys/arm/allwinner/axp81x.c
++++ b/sys/arm/allwinner/axp81x.c
+@@ -67,6 +67,9 @@ MALLOC_DEFINE(M_AXP8XX_REG, "AXP8xx regulator", "AXP8xx power regulator");
+ #define	 AXP_POWERMODE_BAT_PRESENT	(1 << 5)
+ #define	 AXP_POWERMODE_BAT_VALID	(1 << 4)
+ #define	AXP_ICTYPE		0x03
++#define	AXP_POLYPHASE		0x14
++#define	 AXP_POLYPHASE_DCDC23	(1 << 6)
++#define	 AXP_POLYPHASE_DCDC56	(1 << 5)
+ #define	AXP_POWERCTL1		0x10
+ #define	 AXP_POWERCTL1_DCDC7	(1 << 6)	/* AXP813/818 only */
+ #define	 AXP_POWERCTL1_DCDC6	(1 << 5)
+@@ -1502,7 +1505,7 @@ axp8xx_attach(device_t dev)
+ {
+ 	struct axp8xx_softc *sc;
+ 	struct axp8xx_reg_sc *reg;
+-	uint8_t chip_id, val;
++	uint8_t chip_id, val, polyphase;
+ 	phandle_t rnode, child;
+ 	int error, i;
+ 
+@@ -1552,6 +1555,12 @@ axp8xx_attach(device_t dev)
+ 	sc->regs = malloc(sizeof(struct axp8xx_reg_sc *) * sc->nregs,
+ 	    M_AXP8XX_REG, M_WAITOK | M_ZERO);
+ 
++	error = axp8xx_read(dev, AXP_POLYPHASE, &polyphase, 1);
++	if (error != 0) {
++		device_printf(dev, "cannot read the polyphase setup\n");
++		return (error);
++	}
++
+ 	/* Attach known regulators that exist in the DT */
+ 	rnode = ofw_bus_find_child(ofw_bus_get_node(dev), "regulators");
+ 	if (rnode > 0) {
+@@ -1577,6 +1586,17 @@ axp8xx_attach(device_t dev)
+ 					break;
+ 				}
+ 			}
++			/*
++			 * The second phase of a combined rail follows the
++			 * first one.  Registered on its own it has no consumer
++			 * and would be switched off under the CPU's feet.
++			 */
++			if ((regdef->id == AXP8XX_REG_ID_DCDC3 &&
++			    (polyphase & AXP_POLYPHASE_DCDC23) != 0) ||
++			    (regdef->id == AXP8XX_REG_ID_DCDC6 &&
++			    (polyphase & AXP_POLYPHASE_DCDC56) != 0)) {
++				continue;
++			}
+ 			child = ofw_bus_find_child(rnode,
+ 			    regname);
+ 			if (child == 0)

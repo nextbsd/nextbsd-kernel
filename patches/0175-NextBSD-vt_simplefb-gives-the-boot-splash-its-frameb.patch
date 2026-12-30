@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:14:32 +0100
+Subject: [PATCH] NextBSD: vt_simplefb gives the boot splash its
+ framebuffer
+
+A kernel started by U-Boot booti gets no boot video record, so there was
+no boot splash on a simple framebuffer. Call PE_late_console_fb() as
+bcm2835_fbd does; it does nothing when a loader supplied a framebuffer
+or the boot did not ask for the splash.
+---
+ sys/dev/vt/hw/simplefb/simplefb.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/sys/dev/vt/hw/simplefb/simplefb.c b/sys/dev/vt/hw/simplefb/simplefb.c
+index 98053365..7312eb9b 100644
+--- a/sys/dev/vt/hw/simplefb/simplefb.c
++++ b/sys/dev/vt/hw/simplefb/simplefb.c
+@@ -214,6 +214,13 @@ vt_simplefb_init(struct vt_device *vd)
+ 	    size, VM_MEMATTR_WRITE_COMBINING);
+ 	sc->fb_size = size;
+ 
++	/*
++	 * A kernel started by U-Boot booti has no boot video record, so this
++	 * is the first framebuffer the platform expert hears of; without the
++	 * call there is no boot splash. A no-op when a loader gave one.
++	 */
++	PE_late_console_fb(sc);
++
+ 	/*
+ 	 * NextBSD (E93, nextbsd/nextbsd#1067): the driver reports the booter's
+ 	 * framebuffer to the platform expert itself, as xnu's IOFramebuffer
