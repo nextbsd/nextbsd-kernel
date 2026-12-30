@@ -435,7 +435,7 @@ iocat_lookup_compat(const char *want, char *buf, size_t buflen,
 /* What kind of device a work item describes (#185, #329). */
 enum iocat_kind {
 	IOCAT_KIND_PCI = 0,	/* match_word + class_word */
-	IOCAT_KIND_FDT,		/* compat */
+	IOCAT_KIND_FDT,		/* fdt_node */
 	IOCAT_KIND_USB,		/* match_word (product<<16|vendor) + class_word (iface triple) */
 	IOCAT_KIND_ACPI,	/* acpi_handle, resolved to _HID/_CID in thread context */
 	IOCAT_KIND_HID,		/* match_word (product<<16|vendor) + class_word (page<<16|usage) */
@@ -461,9 +461,12 @@ struct iocat_match_work {
 	uint32_t	class_word;
 	char		devname[IOCAT_DEVNAME_MAX];
 	/*
-	 * Device-tree devices have no match word, they have a compatible
-	 * string (#185).
+	 * Device-tree devices have no match word, they have a list of
+	 * compatible strings (#185), read from the node at lookup time.
 	 */
+#ifdef FDT
+	phandle_t	fdt_node;
+#endif
 	char		compat[IOCAT_COMPAT_MAX];
 	/*
 	 * ACPI: the namespace node. Its _HID and first _CID are read once, in
@@ -608,6 +611,35 @@ iocat_lookup_acpi_ids(const char *hid, const char *cid, char *buf,
 }
 #endif
 
+#ifdef FDT
+/*
+ * A node lists its compatible strings from most to least specific, so the
+ * first one that any personality claims wins over a higher probe score on a
+ * later one.  Thread context only: OF_getprop_alloc() may sleep.
+ */
+static int
+iocat_lookup_fdt(phandle_t node, char *buf, size_t buflen, int32_t *score_out)
+{
+	char *list, *p;
+	ssize_t len;
+	int error;
+
+	len = OF_getprop_alloc(node, "compatible", (void **)&list);
+	if (len <= 0) {
+		return (ENOENT);
+	}
+	error = ENOENT;
+	for (p = list; p < list + len; p += strnlen(p, list + len - p) + 1) {
+		error = iocat_lookup_compat(p, buf, buflen, score_out);
+		if (error == 0) {
+			break;
+		}
+	}
+	OF_prop_free(list);
+	return (error);
+}
+#endif
+
 static int
 iocat_lookup_work(const struct iocat_match_work *w, char *buf, size_t buflen,
     int32_t *score_out)
@@ -615,6 +647,11 @@ iocat_lookup_work(const struct iocat_match_work *w, char *buf, size_t buflen,
 
 	switch (w->kind) {
 	case IOCAT_KIND_FDT:
+#ifdef FDT
+		return (iocat_lookup_fdt(w->fdt_node, buf, buflen, score_out));
+#else
+		return (ENOENT);
+#endif
 	case IOCAT_KIND_VMBUS:
 	case IOCAT_KIND_RESOURCES:
 		return (iocat_lookup_compat(w->compat, buf, buflen, score_out));
@@ -813,12 +850,16 @@ iocat_scan_of_subtree(device_t bus, struct iocat_tally *t)
 		compat = ofw_bus_get_compat(kids[i]);
 		if (compat == NULL || *compat == '\0')
 			continue;	/* not an OF node we can match */
+		/* No driver may attach to it, so a kext would load for nothing. */
+		if (!ofw_bus_status_okay(kids[i])) {
+			continue;
+		}
 		t->checked++;
 		if (device_get_driver(kids[i]) != NULL)
 			continue;	/* already has a real owner */
 		t->unmatched++;
-		if (iocat_lookup_compat(compat, bundle, sizeof(bundle),
-		    &score) != 0)
+		if (iocat_lookup_fdt(ofw_bus_get_node(kids[i]), bundle,
+		    sizeof(bundle), &score) != 0)
 			continue;	/* no personality claims it */
 		name = iocat_devname(kids[i], nbuf, sizeof(nbuf));
 		if (bootverbose)
@@ -1375,21 +1416,22 @@ iocat_device_nomatch(void *arg __unused, device_t dev)
 		 * ivar and neither sleeps nor allocates, so it is safe in this
 		 * handler for the same reason the pci_get_* calls above are.
 		 *
-		 * It returns only the FIRST compatible string. A node may list
-		 * several, most specific first, and a personality naming a
-		 * later (more generic) one will not match here. The specific
-		 * string is what a driver personality should name, so this is
-		 * the right default -- but it is a real limit, not an
-		 * oversight.
+		 * It returns only the first compatible string, which is enough
+		 * to tell an OF node apart from other children; the lookup
+		 * reads the whole list from the node.
 		 */
 		compat = ofw_bus_get_compat(dev);
 		if (compat == NULL || *compat == '\0')
 			return;
+		/* Newbus also reports disabled nodes as unmatched. */
+		if (!ofw_bus_status_okay(dev)) {
+			return;
+		}
 		w = malloc(sizeof(*w), M_IOCAT, M_NOWAIT | M_ZERO);
 		if (w == NULL)
 			return;
 		w->kind = IOCAT_KIND_FDT;
-		strlcpy(w->compat, compat, sizeof(w->compat));
+		w->fdt_node = ofw_bus_get_node(dev);
 #else
 		return;
 #endif
