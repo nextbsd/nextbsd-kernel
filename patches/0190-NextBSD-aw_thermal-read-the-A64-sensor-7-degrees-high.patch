@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:00:00 +0100
+Subject: [PATCH 190/190] NextBSD: aw_thermal: correct the A64 temperature
+ conversion
+
+Use the conversion Linux uses for the A64, about 7 degrees above the user
+manual's, and program the throttle and shutdown limits with it instead of
+keeping the hardware's reset values.
+---
+  sys/arm/allwinner/aw_thermal.c | 27 ++++++++++++++++++++++++---
+  1 file changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/sys/arm/allwinner/aw_thermal.c b/sys/arm/allwinner/aw_thermal.c
+index bdb7e2d..d39e1ff 100644
+--- a/sys/arm/allwinner/aw_thermal.c
++++ b/sys/arm/allwinner/aw_thermal.c
+@@ -100,9 +100,17 @@
+ #define	A64_ADC_ACQUIRE_TIME	400	/* 4Mhz/(400 + 1) = 100 us */
+ #define	A64_THERMAL_PER		24	/* 4096 * (24 + 1) / 4Mhz = 25.6 ms */
+ #define	A64_FILTER		0x6	/* Filter enabled, avg of 8 */
+-#define	A64_TEMP_BASE		2170000
+-#define	A64_TEMP_MUL		1000
+-#define	A64_TEMP_DIV		8560
++/*
++ * temp = 260.89 - raw * 0.117, the conversion Linux uses. The one in the user
++ * manual and the vendor kernel, (2170 - raw) / 8.56, reads about 7 degrees
++ * low, so limits expressed with it act that much too late.
++ */
++#define	A64_TEMP_BASE		2608900
++#define	A64_TEMP_MUL		1170
++#define	A64_TEMP_DIV		10000
++/* The hardware's reset limits mean 92 and 114 degrees, too high to keep. */
++#define	A64_INIT_ALARM		85	/* degC */
++#define	A64_INIT_SHUT		106	/* degC */
+ 
+ #define	H3_CLK_RATE		4000000
+ #define	H3_ADC_ACQUIRE_TIME	0x3f
+@@ -207,20 +215,32 @@ a64_to_temp(uint32_t val, int sensor)
+ 	return ((A64_TEMP_BASE - (val * A64_TEMP_MUL)) / A64_TEMP_DIV);
+ }
+ 
++static uint32_t
++a64_to_reg(int val, int sensor)
++{
++	return ((A64_TEMP_BASE - (val * A64_TEMP_DIV)) / A64_TEMP_MUL);
++}
++
+ static const struct aw_thermal_config a64_config = {
+ 	.nsensors = 3,
+ 	.sensors = {
+ 		[0] = {
+ 			.name = "cpu",
+ 			.desc = "CPU temperature",
++			.init_alarm = A64_INIT_ALARM,
++			.init_shut = A64_INIT_SHUT,
+ 		},
+ 		[1] = {
+ 			.name = "gpu1",
+ 			.desc = "GPU temperature 1",
++			.init_alarm = A64_INIT_ALARM,
++			.init_shut = A64_INIT_SHUT,
+ 		},
+ 		[2] = {
+ 			.name = "gpu2",
+ 			.desc = "GPU temperature 2",
++			.init_alarm = A64_INIT_ALARM,
++			.init_shut = A64_INIT_SHUT,
+ 		},
+ 	},
+ 	.clk_rate = A64_CLK_RATE,
+@@ -229,6 +249,7 @@ static const struct aw_thermal_config a64_config = {
+ 	.filter = A64_FILTER,
+ 	.thermal_per = A64_THERMAL_PER,
+ 	.to_temp = a64_to_temp,
++	.to_reg = a64_to_reg,
+ 	.calib0_mask = 0xffffffff,
+ 	.calib1_mask = 0xffff,
+ };
