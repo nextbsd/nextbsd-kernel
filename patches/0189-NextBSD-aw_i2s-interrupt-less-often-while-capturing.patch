@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 05:00:00 +0100
+Subject: [PATCH 189/189] NextBSD: aw_i2s: interrupt less often while
+ capturing
+
+The receive FIFO level was left at its reset value, so capture raised an
+interrupt for every 16 words: about 6000 a second for as long as the
+system mixer holds the input open. Ask for one at half a FIFO.
+---
+  sys/arm/allwinner/aw_i2s.c | 15 ++++++++++++---
+  1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/sys/arm/allwinner/aw_i2s.c b/sys/arm/allwinner/aw_i2s.c
+index 3078cc8..dc80abb 100644
+--- a/sys/arm/allwinner/aw_i2s.c
++++ b/sys/arm/allwinner/aw_i2s.c
+@@ -51,6 +51,12 @@
+ #include "audio_dai_if.h"
+ 
+ #define	FIFO_LEVEL	0x40
++/*
++ * The reset value asks for an interrupt every 16 words, 6000 times a second
++ * during stereo capture. Half of the 64 word FIFO halves that and still
++ * leaves a third of a millisecond to answer before samples are lost.
++ */
++#define	RX_FIFO_LEVEL	0x1f
+ 
+ #define	DA_CTL		0x00
+ #define		DA_CTL_BCLK_OUT (1 << 18)	/* sun8i */
+@@ -92,10 +98,13 @@
+ #define		DA_FCTL_FRX	(1 << 24)
+ #define		DA_FCTL_TXTL_MASK	(0x7f << 12)
+ #define		DA_FCTL_TXTL(v)		(((v) & 0x7f) << 12)
++#define		DA_FCTL_RXTL_MASK	(0x3f << 4)
++#define		DA_FCTL_RXTL(v)		(((v) & 0x3f) << 4)
+ #define		DA_FCTL_TXIM	(1 << 2)
+ #define	DA_FSTA		0x18
+ #define		DA_FSTA_TXE_CNT(v)	(((v) >> 16) & 0xff)
+-#define		DA_FSTA_RXA_CNT(v)	((v) & 0x3f)
++/* Seven bits: a full FIFO holds 64 words, which six bits would read as 0. */
++#define		DA_FSTA_RXA_CNT(v)	((v) & 0x7f)
+ #define	DA_INT		0x1c
+ #define		DA_INT_TX_DRQ	(1 << 7)
+ #define		DA_INT_TXUI_EN	(1 << 6)
+@@ -280,8 +289,8 @@ aw_i2s_init(struct aw_i2s_softc *sc)
+ 
+ 	val = I2S_READ(sc, DA_FCTL);
+ 	val &= ~(DA_FCTL_FTX|DA_FCTL_FRX);
+-	val &= ~(DA_FCTL_TXTL_MASK);
+-	val |= DA_FCTL_TXTL(FIFO_LEVEL);
++	val &= ~(DA_FCTL_TXTL_MASK | DA_FCTL_RXTL_MASK);
++	val |= DA_FCTL_TXTL(FIFO_LEVEL) | DA_FCTL_RXTL(RX_FIFO_LEVEL);
+ 	I2S_WRITE(sc, DA_FCTL, val);
+ 
+ 	I2S_WRITE(sc, DA_TXCNT, 0);
