@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:00:05 +0100
+Subject: [PATCH] NextBSD: ccu_a64: module clocks for I2S0 and I2S1
+
+The device tree nodes of I2S0 and I2S1 name CLK_I2S0 and CLK_I2S1, which
+the driver never registered (only their muxes, without an ID and without
+the gate), so aw_i2s failed with "cannot get i2s_clk clock". The clocks
+take whichever pll_audio tap is exact; they do not program pll_audio
+themselves.
+---
+ sys/dev/clk/allwinner/ccu_a64.c | 28 ++++++++++++++++++++--------
+ 1 file changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/sys/dev/clk/allwinner/ccu_a64.c b/sys/dev/clk/allwinner/ccu_a64.c
+index 779b20a1..cc467cbe 100644
+--- a/sys/dev/clk/allwinner/ccu_a64.c
++++ b/sys/dev/clk/allwinner/ccu_a64.c
+@@ -606,12 +606,24 @@ NM_CLK(spi1_clk,
+     AW_CLK_REPARENT);				/* flags */
+ 
+ static const char *i2s_parents[] = {"pll_audio-8x", "pll_audio-4x", "pll_audio-2x", "pll_audio"};
+-MUX_CLK(i2s0mux_clk,
+-    0, "i2s0mux", i2s_parents,			/* id, name, parents */
+-    0xb0, 16, 2);				/* offset, mux shift, mux width */
+-MUX_CLK(i2s1mux_clk,
+-    0, "i2s1mux", i2s_parents,			/* id, name, parents */
+-    0xb4, 16, 2);				/* offset, mux shift, mux width */
++NM_CLK(i2s0_clk,
++    CLK_I2S0, "i2s0", i2s_parents,			/* id, name, parents */
++    0xb0,					/* offset */
++    0, 0, 0, 0,					/* n factor */
++    0, 0, 0, 0,					/* m factor */
++    16, 2,					/* mux */
++    31,						/* gate */
++    AW_CLK_HAS_GATE | AW_CLK_HAS_MUX |
++    AW_CLK_REPARENT);				/* flags */
++NM_CLK(i2s1_clk,
++    CLK_I2S1, "i2s1", i2s_parents,			/* id, name, parents */
++    0xb4,					/* offset */
++    0, 0, 0, 0,					/* n factor */
++    0, 0, 0, 0,					/* m factor */
++    16, 2,					/* mux */
++    31,						/* gate */
++    AW_CLK_HAS_GATE | AW_CLK_HAS_MUX |
++    AW_CLK_REPARENT);				/* flags */
+ MUX_CLK(i2s2mux_clk,
+     0, "i2s2mux", i2s_parents,			/* id, name, parents */
+     0xb8, 16, 2);				/* offset, mux shift, mux width */
+@@ -763,8 +775,8 @@ static struct aw_ccung_clk a64_ccu_clks[] = {
+ 	{ .type = AW_CLK_PREDIV_MUX, .clk.prediv_mux = &ahb1_clk},
+ 	{ .type = AW_CLK_PREDIV_MUX, .clk.prediv_mux = &ahb2_clk},
+ 	{ .type = AW_CLK_MUX, .clk.mux = &cpux_clk},
+-	{ .type = AW_CLK_MUX, .clk.mux = &i2s0mux_clk},
+-	{ .type = AW_CLK_MUX, .clk.mux = &i2s1mux_clk},
++	{ .type = AW_CLK_NM, .clk.nm = &i2s0_clk},
++	{ .type = AW_CLK_NM, .clk.nm = &i2s1_clk},
+ 	{ .type = AW_CLK_MUX, .clk.mux = &i2s2mux_clk},
+ 	{ .type = AW_CLK_MUX, .clk.mux = &tcon0_clk},
+ 	{ .type = AW_CLK_DIV, .clk.div = &axi_clk},

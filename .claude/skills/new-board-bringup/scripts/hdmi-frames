@@ -1,0 +1,13 @@
+#!/bin/sh
+# Usage: hdmi-frames DEVICE OUTDIR SECONDS   - one frame per second from a UVC HDMI capture dongle
+# hdmi-frames sheet OUTDIR SHEET.jpg [EVERY]  - contact sheet of the frames (every Nth, default 4)
+if [ "$1" = sheet ]; then
+  exec ffmpeg -nostdin -hide_banner -loglevel error -i "$2/f%04d.jpg" \
+    -vf "select='not(mod(n\,${4:-4}))',scale=640:360,tile=4x4:padding=4" -frames:v 1 -y "$3"
+fi
+mkdir -p "$2"
+# only one ffmpeg can hold the device; a second one fails without a message
+pgrep -f "ffmpeg.*$1" >/dev/null && { echo "$1 is in use by another ffmpeg" >&2; exit 1; }
+timeout -s INT "$3" ffmpeg -nostdin -hide_banner -loglevel error -f v4l2 -input_format mjpeg \
+  -video_size 1920x1080 -framerate 30 -i "$1" -vf "fps=1,scale=960:540" -q:v 5 "$2/f%04d.jpg" 2>/dev/null
+ls "$2" | wc -l

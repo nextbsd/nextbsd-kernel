@@ -1,0 +1,9 @@
+#!/bin/sh
+# Usage: BOARD_HOST=<ip or name.local> [BOARD_USER=admin] board-ssh 'command'
+# For a test account WITHOUT a password (NextBSD images: admin, sudo -A for root): answers the
+# prompt with an empty line. Never use this to type a real password.
+A=$(mktemp); printf '#!/bin/sh\necho\n' > "$A"; chmod +x "$A"
+: "${BOARD_HOST:?set BOARD_HOST}"
+SSH_ASKPASS=$A SSH_ASKPASS_REQUIRE=force ssh -o ConnectTimeout=8 -o PubkeyAuthentication=no \
+  -o StrictHostKeyChecking=accept-new "${BOARD_USER:-admin}@$BOARD_HOST" "$@"; r=$?
+rm -f "$A"; exit $r
