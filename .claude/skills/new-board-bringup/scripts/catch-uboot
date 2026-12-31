@@ -1,0 +1,15 @@
+#!/bin/sh
+# Usage: catch-uboot [reboot|wait] [TRIES]
+# Stops U-Boot at its prompt. "reboot" restarts the running OS over SSH first (needs BOARD_HOST);
+# "wait" (default) waits for the user to power-cycle. TRIES x 0.15 s, default 4000 (10 min).
+L=${BOARD_LOG:-$HOME/board-serial.log}; D=$(dirname "$0"); B=$(mktemp)
+S=$(screen -ls | awk '/\t[0-9]+\./{print $1; exit}'); [ -n "$S" ] || { echo "no screen session" >&2; exit 1; }
+N=$(stat -c %s "$L")
+[ "$1" = reboot ] && "$D/board-ssh" 'sync; sync; sudo -A shutdown -r now' >/dev/null 2>&1
+i=0; while [ $i -lt ${2:-4000} ]; do i=$((i+1)); screen -S "$S" -X stuff ' '; sleep 0.15
+  # with a video console the prompt line carries escape sequences: match "=> " anywhere
+  if tail -c +$((N+1)) "$L" | tr -d '\r' | grep -q 'stop autoboot' && tail -c 200 "$L" | grep -q '=> '; then
+    printf '\025' > "$B"; screen -S "$S" -X readbuf "$B"; screen -S "$S" -X paste .   # Ctrl-U: drop the typed spaces
+    rm -f "$B"; echo PROMPT; exit 0
+  fi
+done; rm -f "$B"; echo "no U-Boot prompt seen" >&2; exit 1
