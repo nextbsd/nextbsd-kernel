@@ -1,0 +1,13 @@
+#!/bin/sh
+# Usage: BOARD_HOST=... deploy-uboot IMAGE [DISK] [SEEK_KIB]
+# Writes a U-Boot image to the card while it sits in the board, from the running NextBSD
+# (DISK default /dev/sdda0, offset default 8 KiB = Allwinner), verifies the readback and reboots.
+set -e
+f=$1; disk=${2:-/dev/sdda0}; seek=${3:-8}; D=$(dirname "$0")
+n=$(stat -c %s "$f"); h=$(sha256sum "$f" | cut -d' ' -f1)
+r=$("$D/board-ssh" "cat > /tmp/ub.bin; sudo -A sysctl kern.geom.debugflags=16 >/dev/null; \
+ sudo -A dd if=/tmp/ub.bin of=$disk bs=1k seek=$seek conv=sync 2>/dev/null; \
+ sudo -A dd if=$disk bs=1k skip=$seek count=$(( (n+1023)/1024 )) 2>/dev/null | head -c $n | sha256 -q; \
+ sudo -A sysctl kern.geom.debugflags=0 >/dev/null; sync; sync" < "$f" | tail -1)
+[ "$r" = "$h" ] || { echo "readback mismatch, NOT rebooting" >&2; exit 1; }
+echo "written and verified"
