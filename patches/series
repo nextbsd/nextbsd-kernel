@@ -161,3 +161,4 @@
 0190-NextBSD-aw_thermal-read-the-A64-sensor-7-degrees-high.patch
 0191-NextBSD-unionfs-fsync-works-on-a-descriptor-the-proc.patch
 0192-NextBSD-elf-load-Linux-PIE-binaries-where-Linux-does.patch
+0193-NextBSD-amd64-64-bit-Linux-programs-can-run-32-bit-c.patch
