@@ -1,0 +1,498 @@
+From a7f311aca6014dc97eeb91d0a30303242be10c3f Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 08:46:29 +0000
+Subject: [PATCH] NextBSD: amd64: 64-bit Linux programs can run 32-bit code
+ (Wine wow64)
+
+Move the kernel code and data descriptors to GDT entries 13 and 14, and put
+the 32-bit user code and user data segments where Linux has them, 0x23 and
+0x2b.  Take int $0x80 from 64-bit Linux processes for i386
+set_thread_area(2), with a per-thread descriptor in entry 15, and implement
+modify_ldt(2).
+
+nextbsd/nextbsd-kernel#534
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ezEw7UbcHYDZ3we7rAQSD
+---
+ sys/amd64/amd64/cpu_switch.S          |   4 +
+ sys/amd64/amd64/exception.S           |  10 ++
+ sys/amd64/amd64/exec_machdep.c        |   1 +
+ sys/amd64/amd64/genassym.c            |   4 +
+ sys/amd64/amd64/machdep.c             |  36 ++++--
+ sys/amd64/amd64/sys_machdep.c         |  17 +++
+ sys/amd64/amd64/vm_machdep.c          |   2 +
+ sys/amd64/ia32/ia32_syscall.c         |   6 +
+ sys/amd64/include/md_var.h            |   4 +
+ sys/amd64/linux/linux_dummy_machdep.c |   1 -
+ sys/amd64/linux/linux_machdep.c       | 164 ++++++++++++++++++++++++++
+ sys/amd64/linux/linux_sysvec.c        |   1 +
+ sys/sys/proc.h                        |   4 +
+ sys/x86/include/segments.h            |  13 +-
+ 14 files changed, 255 insertions(+), 12 deletions(-)
+
+diff --git a/sys/amd64/amd64/cpu_switch.S b/sys/amd64/amd64/cpu_switch.S
+index 5c76114b7..853cddd62 100644
+--- a/sys/amd64/amd64/cpu_switch.S
++++ b/sys/amd64/amd64/cpu_switch.S
+@@ -176,6 +176,10 @@ ld_ldt:	lldt	%ax
+ 	shrl	$8,%eax
+ 	movb	%al,7(%rdx)
+ 
++	/* Restore the 32-bit TLS descriptor, %rdx is still GS32P */
++	movq	TD_TLS32(%r12),%rax
++	movq	%rax,GS32P_TLS32(%rdx)
++
+ do_kthread:
+ 	/* Do we need to reload tss ? */
+ 	movq	PCPU(TSSP),%rax
+diff --git a/sys/amd64/amd64/exception.S b/sys/amd64/amd64/exception.S
+index c259f6df0..1a77fcf77 100644
+--- a/sys/amd64/amd64/exception.S
++++ b/sys/amd64/amd64/exception.S
+@@ -1165,6 +1165,11 @@ ld_fs:
+ 	movw	%ax,%fs
+ 	testl	$PCB_32BIT,PCB_FLAGS(%r8)
+ 	jnz	after_ld_fsbase
++	cmpw	$KUTLS32SEL,%ax
++	jne	9f
++	cmpq	$KUCSEL,TF_CS(%rsp)
++	jne	after_ld_fsbase
++9:
+ 	movl	$MSR_FSBASE,%ecx
+ 	movl	PCB_FSBASE(%r8),%eax
+ 	movl	PCB_FSBASE+4(%r8),%edx
+@@ -1522,6 +1527,11 @@ fred_ld_fs:
+ 	movw	%ax,%fs
+ 	testl	$PCB_32BIT,PCB_FLAGS(%r8)
+ 	jnz	after_fred_fs
++	cmpw	$KUTLS32SEL,%ax
++	jne	9f
++	cmpq	$KUCSEL,TF_CS(%rsp)
++	jne	after_fred_fs
++9:
+ 	movq	PCB_FSBASE(%r8),%rax
+ 	.globl	fred_ld_fsbase
+ fred_ld_fsbase:
+diff --git a/sys/amd64/amd64/exec_machdep.c b/sys/amd64/amd64/exec_machdep.c
+index 698a81911..87b5ad7f6 100644
+--- a/sys/amd64/amd64/exec_machdep.c
++++ b/sys/amd64/amd64/exec_machdep.c
+@@ -430,6 +430,7 @@ exec_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
+ 
+ 	if (td->td_proc->p_md.md_ldt != NULL)
+ 		user_ldt_free(td);
++	set_tls32_desc(td, 0);
+ 
+ 	update_pcb_bases(pcb);
+ 	pcb->pcb_fsbase = pcb->pcb_tlsbase = 0;
+diff --git a/sys/amd64/amd64/genassym.c b/sys/amd64/amd64/genassym.c
+index b03c9b806..e675027b7 100644
+--- a/sys/amd64/amd64/genassym.c
++++ b/sys/amd64/amd64/genassym.c
+@@ -82,6 +82,7 @@ ASSYM(TD_PROC, offsetof(struct thread, td_proc));
+ ASSYM(TD_FRAME, offsetof(struct thread, td_frame));
+ ASSYM(TD_MD, offsetof(struct thread, td_md));
+ ASSYM(TD_MD_PCB, offsetof(struct thread, td_md.md_pcb));
++ASSYM(TD_TLS32, offsetof(struct thread, td_tls32));
+ ASSYM(TD_MD_STACK_BASE, offsetof(struct thread, td_md.md_stack_base));
+ 
+ ASSYM(TDP_CALLCHAIN, TDP_CALLCHAIN);
+@@ -287,6 +288,9 @@ ASSYM(KUCSEL, GSEL(GUCODE_SEL, SEL_UPL));
+ ASSYM(KUDSEL, GSEL(GUDATA_SEL, SEL_UPL));
+ ASSYM(KUC32SEL, GSEL(GUCODE32_SEL, SEL_UPL));
+ ASSYM(KUF32SEL, GSEL(GUFS32_SEL, SEL_UPL));
++ASSYM(KUTLS32SEL, GSEL(GTLS32_SEL, SEL_UPL));
++ASSYM(GS32P_TLS32, (GTLS32_SEL - GUGS32_SEL) *
++    sizeof(struct user_segment_descriptor));
+ ASSYM(KUG32SEL, GSEL(GUGS32_SEL, SEL_UPL));
+ ASSYM(TSSSEL, GSEL(GPROC0_SEL, SEL_KPL));
+ ASSYM(LDTSEL, GSEL(GUSERLDT_SEL, SEL_KPL));
+diff --git a/sys/amd64/amd64/machdep.c b/sys/amd64/amd64/machdep.c
+index 2472eca54..2af2030fd 100644
+--- a/sys/amd64/amd64/machdep.c
++++ b/sys/amd64/amd64/machdep.c
+@@ -429,23 +429,23 @@ struct soft_segment_descriptor gdt_segs[] = {
+ 	.ssd_long = 0,
+ 	.ssd_def32 = 1,
+ 	.ssd_gran = 1		},
+-[GCODE_SEL] = { /* 4 Code Descriptor for kernel */
++[GUCODE32_LINUX_SEL] = { /* 4 32 bit Code for user, Linux selector */
+ 	.ssd_base = 0x0,
+ 	.ssd_limit = 0xfffff,
+ 	.ssd_type = SDT_MEMERA,
+-	.ssd_dpl = SEL_KPL,
++	.ssd_dpl = SEL_UPL,
+ 	.ssd_p = 1,
+-	.ssd_long = 1,
+-	.ssd_def32 = 0,
++	.ssd_long = 0,
++	.ssd_def32 = 1,
+ 	.ssd_gran = 1		},
+-[GDATA_SEL] = { /* 5 Data Descriptor for kernel */
++[GUDATA_LINUX_SEL] = { /* 5 Data for user, Linux selector */
+ 	.ssd_base = 0x0,
+ 	.ssd_limit = 0xfffff,
+ 	.ssd_type = SDT_MEMRWA,
+-	.ssd_dpl = SEL_KPL,
++	.ssd_dpl = SEL_UPL,
+ 	.ssd_p = 1,
+-	.ssd_long = 1,
+-	.ssd_def32 = 0,
++	.ssd_long = 0,
++	.ssd_def32 = 1,
+ 	.ssd_gran = 1		},
+ [GUCODE32_SEL] = { /* 6 32 bit Code Descriptor for user */
+ 	.ssd_base = 0x0,
+@@ -510,6 +510,26 @@ struct soft_segment_descriptor gdt_segs[] = {
+ 	.ssd_long = 0,
+ 	.ssd_def32 = 0,
+ 	.ssd_gran = 0		},
++[GCODE_SEL] = { /* 13 Code Descriptor for kernel */
++	.ssd_base = 0x0,
++	.ssd_limit = 0xfffff,
++	.ssd_type = SDT_MEMERA,
++	.ssd_dpl = SEL_KPL,
++	.ssd_p = 1,
++	.ssd_long = 1,
++	.ssd_def32 = 0,
++	.ssd_gran = 1		},
++[GDATA_SEL] = { /* 14 Data Descriptor for kernel */
++	.ssd_base = 0x0,
++	.ssd_limit = 0xfffff,
++	.ssd_type = SDT_MEMRWA,
++	.ssd_dpl = SEL_KPL,
++	.ssd_p = 1,
++	.ssd_long = 1,
++	.ssd_def32 = 0,
++	.ssd_gran = 1		},
++[GTLS32_SEL] = { /* 15 Per-thread 32 bit TLS, filled on context switch */
++	.ssd_p = 0		},
+ };
+ _Static_assert(nitems(gdt_segs) == NGDT, "Stale NGDT");
+ 
+diff --git a/sys/amd64/amd64/sys_machdep.c b/sys/amd64/amd64/sys_machdep.c
+index 02b2567dd..14101a87f 100644
+--- a/sys/amd64/amd64/sys_machdep.c
++++ b/sys/amd64/amd64/sys_machdep.c
+@@ -675,6 +675,23 @@ user_ldt_deref(struct proc_ldt *pldt)
+  * arch-specific format (i.e. i386-specific in this case), not in
+  * the OS-specific one.
+  */
++bool (*ia32_lp64_int80_hook)(struct thread *td);
++
++/* Install td's 32-bit TLS descriptor, loaded into the GDT on context switch. */
++void
++set_tls32_desc(struct thread *td, uint64_t desc)
++{
++	uint64_t *gs32p;
++
++	critical_enter();
++	td->td_tls32 = desc;
++	if (td == curthread) {
++		gs32p = (uint64_t *)PCPU_GET(gs32p);
++		gs32p[GTLS32_SEL - GUGS32_SEL] = desc;
++	}
++	critical_exit();
++}
++
+ int
+ amd64_get_ldt(struct thread *td, struct i386_ldt_args *uap)
+ {
+diff --git a/sys/amd64/amd64/vm_machdep.c b/sys/amd64/amd64/vm_machdep.c
+index 2fd3c2443..c74e58c93 100644
+--- a/sys/amd64/amd64/vm_machdep.c
++++ b/sys/amd64/amd64/vm_machdep.c
+@@ -148,6 +148,8 @@ copy_thread(struct thread *td1, struct thread *td2)
+ 		update_pcb_bases(td1->td_pcb);
+ 	}
+ 
++	td2->td_tls32 = td1->td_tls32;
++
+ 	/* Copy td1's pcb */
+ 	bcopy(td1->td_pcb, pcb2, sizeof(*pcb2));
+ 
+diff --git a/sys/amd64/ia32/ia32_syscall.c b/sys/amd64/ia32/ia32_syscall.c
+index edafb753f..7ec62371c 100644
+--- a/sys/amd64/ia32/ia32_syscall.c
++++ b/sys/amd64/ia32/ia32_syscall.c
+@@ -219,6 +219,12 @@ ia32_syscall(struct trapframe *frame)
+ 	td = curthread;
+ 	td->td_frame = frame;
+ 	if (__predict_false(SV_PROC_FLAG(td->td_proc, SV_ILP32) == 0)) {
++		if (SV_PROC_ABI(td->td_proc) == SV_ABI_LINUX &&
++		    ia32_lp64_int80_hook != NULL &&
++		    ia32_lp64_int80_hook(td)) {
++			userret(td, td->td_frame);
++			return;
++		}
+ 		ksiginfo_init_trap(&ksi);
+ 		ksi.ksi_signo = SIGBUS;
+ 		ksi.ksi_code = BUS_OBJERR;
+diff --git a/sys/amd64/include/md_var.h b/sys/amd64/include/md_var.h
+index c3b5f2050..0e1589834 100644
+--- a/sys/amd64/include/md_var.h
++++ b/sys/amd64/include/md_var.h
+@@ -113,6 +113,10 @@ void	disable_splitlock_ac(void);
+ void	disable_splitlock(struct thread *td);
+ void	exec_splitlock(struct thread *td);
+ 
++void	set_tls32_desc(struct thread *td, uint64_t desc);
++/* int $0x80 from a 64-bit process; returns false if not taken */
++extern bool (*ia32_lp64_int80_hook)(struct thread *td);
++
+ void	wrmsr_early_safe_start(void);
+ void	wrmsr_early_safe_end(void);
+ int	wrmsr_early_safe(u_int msr, uint64_t data);
+diff --git a/sys/amd64/linux/linux_dummy_machdep.c b/sys/amd64/linux/linux_dummy_machdep.c
+index 53bdb8099..c8e1c4155 100644
+--- a/sys/amd64/linux/linux_dummy_machdep.c
++++ b/sys/amd64/linux/linux_dummy_machdep.c
+@@ -48,7 +48,6 @@ UNIMPLEMENTED(get_thread_area);
+ UNIMPLEMENTED(set_thread_area);
+ UNIMPLEMENTED(uselib);
+ 
+-DUMMY(modify_ldt);
+ 
+ DUMMY(ioperm);
+ DUMMY(io_setup);
+diff --git a/sys/amd64/linux/linux_machdep.c b/sys/amd64/linux/linux_machdep.c
+index e22a3ed22..87cf8b23f 100644
+--- a/sys/amd64/linux/linux_machdep.c
++++ b/sys/amd64/linux/linux_machdep.c
+@@ -31,6 +31,7 @@
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/kernel.h>
+ #include <sys/ktr.h>
+ #include <sys/lock.h>
+ #include <sys/mman.h>
+@@ -451,3 +452,166 @@ linux_ptrace_pokeuser(struct thread *td, pid_t pid, void *addr, void *data)
+ 	return (kern_ptrace(td, PT_SETREGS, pid, &b_reg, 0));
+ }
+ #undef LINUX_URO
++
++/*
++ * 32-bit code inside 64-bit Linux programs (Wine's wow64): the LDT and i386
++ * set_thread_area(2).
++ */
++struct l_seg_desc {
++	l_uint		entry_number;
++	l_uint		base_addr;
++	l_uint		limit;
++	l_uint		flags;
++};
++
++#define	LDESC_32BIT		0x01
++#define	LDESC_CONTENTS(f)	(((f) >> 1) & 0x3)
++#define	LDESC_RO		0x08
++#define	LDESC_PAGES		0x10
++#define	LDESC_NOT_PRESENT	0x20
++#define	LDESC_USEABLE		0x40
++
++#define	LINUX_LDT_ENTRIES	8192
++#define	LINUX32_SYS_set_thread_area	243
++
++static int
++linux_seg_desc(const struct l_seg_desc *info, struct user_segment_descriptor *sd)
++{
++
++	bzero(sd, sizeof(*sd));
++	/* An empty entry, as Linux defines it, clears the slot. */
++	if (info->base_addr == 0 && info->limit == 0 &&
++	    (info->flags & ~LDESC_USEABLE) == 0)
++		return (0);
++	if (info->base_addr == 0 && info->limit == 0 &&
++	    (info->flags & ~LDESC_USEABLE) == (LDESC_RO | LDESC_NOT_PRESENT))
++		return (0);
++	/* No conforming code segments. */
++	if (LDESC_CONTENTS(info->flags) == 3)
++		return (EINVAL);
++
++	sd->sd_lolimit = info->limit & 0xffff;
++	sd->sd_hilimit = (info->limit >> 16) & 0xf;
++	sd->sd_lobase = info->base_addr & 0xffffff;
++	sd->sd_hibase = (info->base_addr >> 24) & 0xff;
++	/* Code or data segment, accessed. */
++	sd->sd_type = 0x10 | (LDESC_CONTENTS(info->flags) << 2) |
++	    ((info->flags & LDESC_RO) != 0 ? 0 : 0x2) | 0x1;
++	sd->sd_dpl = SEL_UPL;
++	sd->sd_p = (info->flags & LDESC_NOT_PRESENT) == 0;
++	sd->sd_def32 = (info->flags & LDESC_32BIT) != 0;
++	sd->sd_gran = (info->flags & LDESC_PAGES) != 0;
++	return (0);
++}
++
++int
++linux_modify_ldt(struct thread *td, struct linux_modify_ldt_args *args __unused)
++{
++	struct user_segment_descriptor sd;
++	struct i386_ldt_args uap;
++	struct l_seg_desc info;
++	struct proc_ldt *pldt;
++	l_ulong bytecount;
++	void *ptr;
++	size_t len;
++	int error, func;
++
++	func = td->td_frame->tf_rdi;
++	ptr = (void *)td->td_frame->tf_rsi;
++	bytecount = td->td_frame->tf_rdx;
++
++	switch (func) {
++	case 0:		/* read */
++		pldt = td->td_proc->p_md.md_ldt;
++		if (pldt == NULL)
++			return (0);
++		len = MIN(bytecount, max_ldt_segment * sizeof(sd));
++		error = copyout(pldt->ldt_base, ptr, len);
++		if (error == 0)
++			td->td_retval[0] = len;
++		return (error);
++	case 1:		/* write, old format */
++	case 0x11:	/* write */
++		if (bytecount != sizeof(info))
++			return (EINVAL);
++		error = copyin(ptr, &info, sizeof(info));
++		if (error != 0)
++			return (error);
++		if (info.entry_number >= LINUX_LDT_ENTRIES)
++			return (EINVAL);
++		error = linux_seg_desc(&info, &sd);
++		if (error != 0)
++			return (error);
++		uap.start = info.entry_number;
++		uap.num = 1;
++		uap.descs = NULL;
++		error = amd64_set_ldt(td, &uap, &sd);
++		/* Linux returns 0, not the entry number. */
++		td->td_retval[0] = 0;
++		return (error);
++	default:
++		return (ENOSYS);
++	}
++}
++
++static int
++linux_int80_set_thread_area(struct thread *td, void *uptr)
++{
++	struct user_segment_descriptor sd;
++	struct l_seg_desc info;
++	uint64_t raw;
++	int error;
++
++	error = copyin(uptr, &info, sizeof(info));
++	if (error != 0)
++		return (error);
++	/* There is one slot. */
++	if (info.entry_number != -1 && info.entry_number != GTLS32_SEL)
++		return (EINVAL);
++	error = linux_seg_desc(&info, &sd);
++	if (error != 0)
++		return (error);
++	info.entry_number = GTLS32_SEL;
++	error = copyout(&info, uptr, sizeof(info));
++	if (error != 0)
++		return (error);
++	_Static_assert(sizeof(sd) == sizeof(raw), "descriptor size");
++	memcpy(&raw, &sd, sizeof(raw));
++	set_tls32_desc(td, raw);
++	return (0);
++}
++
++/*
++ * int $0x80 from a 64-bit process takes i386 system call numbers.  Only
++ * set_thread_area is implemented.
++ */
++static bool
++linux_lp64_int80(struct thread *td)
++{
++	struct trapframe *frame = td->td_frame;
++	int error;
++
++	if ((uint32_t)frame->tf_rax == LINUX32_SYS_set_thread_area)
++		error = linux_int80_set_thread_area(td,
++		    (void *)(uintptr_t)(uint32_t)frame->tf_rbx);
++	else
++		error = ENOSYS;
++	frame->tf_rax = error == 0 ? 0 : bsd_to_linux_errno(error);
++	return (true);
++}
++
++static void
++linux_int80_load(void *arg __unused)
++{
++
++	ia32_lp64_int80_hook = linux_lp64_int80;
++}
++SYSINIT(linux_int80, SI_SUB_EXEC, SI_ORDER_ANY, linux_int80_load, NULL);
++
++static void
++linux_int80_unload(void *arg __unused)
++{
++
++	ia32_lp64_int80_hook = NULL;
++}
++SYSUNINIT(linux_int80, SI_SUB_EXEC, SI_ORDER_ANY, linux_int80_unload, NULL);
+diff --git a/sys/amd64/linux/linux_sysvec.c b/sys/amd64/linux/linux_sysvec.c
+index 657f21bcc..8cab9cdb1 100644
+--- a/sys/amd64/linux/linux_sysvec.c
++++ b/sys/amd64/linux/linux_sysvec.c
+@@ -244,6 +244,7 @@ linux_exec_setregs(struct thread *td, struct image_params *imgp,
+ 
+ 	if (td->td_proc->p_md.md_ldt != NULL)
+ 		user_ldt_free(td);
++	set_tls32_desc(td, 0);
+ 
+ 	pcb->pcb_fsbase = 0;
+ 	pcb->pcb_gsbase = 0;
+diff --git a/sys/sys/proc.h b/sys/sys/proc.h
+index 84f579188..50d81fe1a 100644
+--- a/sys/sys/proc.h
++++ b/sys/sys/proc.h
+@@ -392,6 +392,10 @@ struct thread {
+ #ifdef EPOCH_TRACE
+ 	SLIST_HEAD(, epoch_tracker) td_epochs;
+ #endif
++#ifdef __amd64__
++	/* At the end, to leave the KBI offsets where they are. */
++	uint64_t	td_tls32;	/* (k) GTLS32_SEL descriptor */
++#endif
+ };
+ 
+ struct thread0_storage {
+diff --git a/sys/x86/include/segments.h b/sys/x86/include/segments.h
+index c689ea560..6998356ad 100644
+--- a/sys/x86/include/segments.h
++++ b/sys/x86/include/segments.h
+@@ -258,8 +258,12 @@ union descriptor {
+ #define	GNULL2_SEL	1	/* Null Descriptor */
+ #define	GUFS32_SEL	2	/* User 32 bit %fs Descriptor */
+ #define	GUGS32_SEL	3	/* User 32 bit %gs Descriptor */
+-#define	GCODE_SEL	4	/* Kernel Code Descriptor */
+-#define	GDATA_SEL	5	/* Kernel Data Descriptor */
++/*
++ * Entries 4 and 5 are where Linux/amd64 programs expect its 32-bit code
++ * (selector 0x23) and user data (0x2b) segments.
++ */
++#define	GUCODE32_LINUX_SEL 4	/* User 32 bit code, Linux selector */
++#define	GUDATA_LINUX_SEL 5	/* User Data, Linux selector */
+ #define	GUCODE32_SEL	6	/* User 32 bit code Descriptor */
+ #define	GUDATA_SEL	7	/* User 32/64 bit Data Descriptor */
+ #define	GUCODE_SEL	8	/* User 64 bit Code Descriptor */
+@@ -267,7 +271,10 @@ union descriptor {
+ /* slot 10 is second half of GPROC0_SEL */
+ #define	GUSERLDT_SEL	11	/* LDT */
+ /* slot 12 is second half of GUSERLDT_SEL */
+-#define	NGDT 		13
++#define	GCODE_SEL	13	/* Kernel Code Descriptor */
++#define	GDATA_SEL	14	/* Kernel Data Descriptor */
++#define	GTLS32_SEL	15	/* Per-thread 32 bit TLS, Linux int $0x80 */
++#define NGDT 		16
+ #endif /* __i386__ */
+ 
+ #endif /* !_X86_SEGMENTS_H_ */
+-- 
+2.43.0
+
