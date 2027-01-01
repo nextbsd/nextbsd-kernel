@@ -1,4 +1,4 @@
-From ff3c7ea8310c35f9aa81e422d469f5c1e0c921bc Mon Sep 17 00:00:00 2001
+From a7f311aca6014dc97eeb91d0a30303242be10c3f Mon Sep 17 00:00:00 2001
 From: probonopd <probonopd@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 08:46:29 +0000
 Subject: [PATCH] NextBSD: amd64: 64-bit Linux programs can run 32-bit code
@@ -24,15 +24,15 @@ Claude-Session: https://claude.ai/code/session_017ezEw7UbcHYDZ3we7rAQSD
  sys/amd64/amd64/vm_machdep.c          |   2 +
  sys/amd64/ia32/ia32_syscall.c         |   6 +
  sys/amd64/include/md_var.h            |   4 +
- sys/amd64/include/proc.h              |   1 +
  sys/amd64/linux/linux_dummy_machdep.c |   1 -
  sys/amd64/linux/linux_machdep.c       | 164 ++++++++++++++++++++++++++
  sys/amd64/linux/linux_sysvec.c        |   1 +
+ sys/sys/proc.h                        |   4 +
  sys/x86/include/segments.h            |  13 +-
- 14 files changed, 252 insertions(+), 12 deletions(-)
+ 14 files changed, 255 insertions(+), 12 deletions(-)
 
 diff --git a/sys/amd64/amd64/cpu_switch.S b/sys/amd64/amd64/cpu_switch.S
-index 5c76114b7..b7dccbf36 100644
+index 5c76114b7..853cddd62 100644
 --- a/sys/amd64/amd64/cpu_switch.S
 +++ b/sys/amd64/amd64/cpu_switch.S
 @@ -176,6 +176,10 @@ ld_ldt:	lldt	%ax
@@ -40,7 +40,7 @@ index 5c76114b7..b7dccbf36 100644
  	movb	%al,7(%rdx)
  
 +	/* Restore the 32-bit TLS descriptor, %rdx is still GS32P */
-+	movq	TD_MD_TLS32(%r12),%rax
++	movq	TD_TLS32(%r12),%rax
 +	movq	%rax,GS32P_TLS32(%rdx)
 +
  do_kthread:
@@ -87,14 +87,14 @@ index 698a81911..87b5ad7f6 100644
  	update_pcb_bases(pcb);
  	pcb->pcb_fsbase = pcb->pcb_tlsbase = 0;
 diff --git a/sys/amd64/amd64/genassym.c b/sys/amd64/amd64/genassym.c
-index b03c9b806..71fa3d3ab 100644
+index b03c9b806..e675027b7 100644
 --- a/sys/amd64/amd64/genassym.c
 +++ b/sys/amd64/amd64/genassym.c
 @@ -82,6 +82,7 @@ ASSYM(TD_PROC, offsetof(struct thread, td_proc));
  ASSYM(TD_FRAME, offsetof(struct thread, td_frame));
  ASSYM(TD_MD, offsetof(struct thread, td_md));
  ASSYM(TD_MD_PCB, offsetof(struct thread, td_md.md_pcb));
-+ASSYM(TD_MD_TLS32, offsetof(struct thread, td_md.md_tls32));
++ASSYM(TD_TLS32, offsetof(struct thread, td_tls32));
  ASSYM(TD_MD_STACK_BASE, offsetof(struct thread, td_md.md_stack_base));
  
  ASSYM(TDP_CALLCHAIN, TDP_CALLCHAIN);
@@ -172,7 +172,7 @@ index 2472eca54..2af2030fd 100644
  _Static_assert(nitems(gdt_segs) == NGDT, "Stale NGDT");
  
 diff --git a/sys/amd64/amd64/sys_machdep.c b/sys/amd64/amd64/sys_machdep.c
-index 02b2567dd..c504eaf15 100644
+index 02b2567dd..14101a87f 100644
 --- a/sys/amd64/amd64/sys_machdep.c
 +++ b/sys/amd64/amd64/sys_machdep.c
 @@ -675,6 +675,23 @@ user_ldt_deref(struct proc_ldt *pldt)
@@ -188,7 +188,7 @@ index 02b2567dd..c504eaf15 100644
 +	uint64_t *gs32p;
 +
 +	critical_enter();
-+	td->td_md.md_tls32 = desc;
++	td->td_tls32 = desc;
 +	if (td == curthread) {
 +		gs32p = (uint64_t *)PCPU_GET(gs32p);
 +		gs32p[GTLS32_SEL - GUGS32_SEL] = desc;
@@ -200,14 +200,14 @@ index 02b2567dd..c504eaf15 100644
  amd64_get_ldt(struct thread *td, struct i386_ldt_args *uap)
  {
 diff --git a/sys/amd64/amd64/vm_machdep.c b/sys/amd64/amd64/vm_machdep.c
-index 2fd3c2443..29e461d5f 100644
+index 2fd3c2443..c74e58c93 100644
 --- a/sys/amd64/amd64/vm_machdep.c
 +++ b/sys/amd64/amd64/vm_machdep.c
 @@ -148,6 +148,8 @@ copy_thread(struct thread *td1, struct thread *td2)
  		update_pcb_bases(td1->td_pcb);
  	}
  
-+	td2->td_md.md_tls32 = td1->td_md.md_tls32;
++	td2->td_tls32 = td1->td_tls32;
 +
  	/* Copy td1's pcb */
  	bcopy(td1->td_pcb, pcb2, sizeof(*pcb2));
@@ -244,18 +244,6 @@ index c3b5f2050..0e1589834 100644
  void	wrmsr_early_safe_start(void);
  void	wrmsr_early_safe_end(void);
  int	wrmsr_early_safe(u_int msr, uint64_t data);
-diff --git a/sys/amd64/include/proc.h b/sys/amd64/include/proc.h
-index 6c75c7c1c..83a271362 100644
---- a/sys/amd64/include/proc.h
-+++ b/sys/amd64/include/proc.h
-@@ -78,6 +78,7 @@ struct mdthread {
- 	struct pcb md_pcb;
- 	vm_offset_t md_stack_base;
- 	void *md_usr_fpu_save;
-+	uint64_t md_tls32;		/* (k) GTLS32_SEL descriptor */
- };
- 
- #define	TDF_MD_SPLITLOCK_AC	0x00000001	/* Disable split cache lines */
 diff --git a/sys/amd64/linux/linux_dummy_machdep.c b/sys/amd64/linux/linux_dummy_machdep.c
 index 53bdb8099..c8e1c4155 100644
 --- a/sys/amd64/linux/linux_dummy_machdep.c
@@ -459,6 +447,21 @@ index 657f21bcc..8cab9cdb1 100644
  
  	pcb->pcb_fsbase = 0;
  	pcb->pcb_gsbase = 0;
+diff --git a/sys/sys/proc.h b/sys/sys/proc.h
+index 84f579188..50d81fe1a 100644
+--- a/sys/sys/proc.h
++++ b/sys/sys/proc.h
+@@ -392,6 +392,10 @@ struct thread {
+ #ifdef EPOCH_TRACE
+ 	SLIST_HEAD(, epoch_tracker) td_epochs;
+ #endif
++#ifdef __amd64__
++	/* At the end, to leave the KBI offsets where they are. */
++	uint64_t	td_tls32;	/* (k) GTLS32_SEL descriptor */
++#endif
+ };
+ 
+ struct thread0_storage {
 diff --git a/sys/x86/include/segments.h b/sys/x86/include/segments.h
 index c689ea560..6998356ad 100644
 --- a/sys/x86/include/segments.h
