@@ -1,0 +1,67 @@
+From b26f3f9941671c724babe7efb48e61e05379925e Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 08:38:41 +0000
+Subject: [PATCH 2/3] NextBSD: elf: load Linux PIE binaries where Linux does
+
+The default pie_base, 0x1021000, is inside the range Wine's preloader
+reserves.  Add kern.elf64.linux_pie_base, 0x555555554000.
+
+nextbsd/nextbsd-kernel#535
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ezEw7UbcHYDZ3we7rAQSD
+---
+ sys/kern/imgact_elf.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/sys/kern/imgact_elf.c b/sys/kern/imgact_elf.c
+index 995206884..55aa3f524 100644
+--- a/sys/kern/imgact_elf.c
++++ b/sys/kern/imgact_elf.c
+@@ -204,6 +204,27 @@ SYSCTL_PROC(ELF_NODE_OID, OID_AUTO, pie_base,
+     sysctl_pie_base, "LU",
+     "PIE load base without randomization");
+ 
++#if __ELF_WORD_SIZE == 64
++/*
++ * Linux programs expect PIE images where Linux puts them.  Wine, for one,
++ * reserves the low 2G for Windows images and cannot start from inside it.
++ */
++static u_long __elfN(linux_pie_base) = 0x555555554000UL;
++SYSCTL_ULONG(ELF_NODE_OID, OID_AUTO, linux_pie_base, CTLFLAG_RWTUN,
++    &__elfN(linux_pie_base), 0,
++    "PIE load base without randomization, Linux binaries");
++#endif
++
++static u_long
++__elfN(sv_pie_base)(const struct sysentvec *sv)
++{
++#if __ELF_WORD_SIZE == 64
++	if ((sv->sv_flags & SV_ABI_MASK) == SV_ABI_LINUX)
++		return (trunc_page(__elfN(linux_pie_base)));
++#endif
++	return (__elfN(pie_base));
++}
++
+ SYSCTL_NODE(ELF_NODE_OID, OID_AUTO, aslr,
+     CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
+     "");
+@@ -1349,13 +1370,13 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
+ 		if (baddr == 0) {
+ 			if ((sv->sv_flags & SV_ASLR) == 0 ||
+ 			    (fctl0 & NT_FREEBSD_FCTL_ASLR_DISABLE) != 0)
+-				imgp->et_dyn_addr = __elfN(pie_base);
++				imgp->et_dyn_addr = __elfN(sv_pie_base)(sv);
+ 			else if ((__elfN(pie_aslr_enabled) &&
+ 			    (imgp->proc->p_flag2 & P2_ASLR_DISABLE) == 0) ||
+ 			    (imgp->proc->p_flag2 & P2_ASLR_ENABLE) != 0)
+ 				imgp->et_dyn_addr = ET_DYN_ADDR_RAND;
+ 			else
+-				imgp->et_dyn_addr = __elfN(pie_base);
++				imgp->et_dyn_addr = __elfN(sv_pie_base)(sv);
+ 		}
+ 	}
+ 	if ((sv->sv_flags & SV_ASLR) == 0 ||
+-- 
+2.43.0
+
