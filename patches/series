@@ -159,3 +159,4 @@
 0188-NextBSD-aw_clk-keep-fixed-factors-out-of-the-registe.patch
 0189-NextBSD-aw_i2s-interrupt-less-often-while-capturing.patch
 0190-NextBSD-aw_thermal-read-the-A64-sensor-7-degrees-high.patch
+0191-NextBSD-unionfs-fsync-works-on-a-descriptor-the-proc.patch
